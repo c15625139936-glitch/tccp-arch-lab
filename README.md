@@ -120,14 +120,16 @@ CKafka 给你 at-least-once + 仅分区内有序，剩下的事（去重、保�
 
 这三条都是真机撞出来的，不是纸面推演，写在这里省下一次重撞：
 
-**1. 安全组的命名空间是分裂的。**
+**1. 安全组在腾讯云是地域级资源，不属于 VPC。**
+官方「资源位置属性」表：sg-xxx 单地域多可用区可用，只能与同一地域的实例关联。
+三条证据：控制台 CVM / VPC 两个入口都没有「所属网络」；`CreateSecurityGroup` 无 VpcId 入参；
+`SecurityGroup` 响应对象无 VpcId 字段。对照 AWS——那边安全组属于 VPC。这是两朵云的结构性差异，
+按 AWS 的直觉去腾讯云找"所属网络"会白找半小时。
+
+**2. 安全组的命名空间是分裂的。**
 命令在 `vpc` 命名空间（`tccli vpc DescribeSecurityGroups`），权限校验却走 `cvm:` 前缀
 （错误信息写 `(cvm:DescribeSecurityGroups)`）。所以在 CAM 里给 `cvm:DescribeSecurityGroup*`，
 在终端里敲 `tccli vpc ...`，两边都得对。
-
-**2. `tccli vpc CreateSecurityGroup` 不接受 `--VpcId`。**
-实测参数只有 `GroupName` / `GroupDescription` / `ProjectId` / `Tags`，建不出指定 VPC 的安全组。
-建组走控制台（2 分钟 3 个），规则用 `CreateSecurityGroupPolicies` 批量写——规则才是容易写错的部分。
 
 **3. CAM 策略分析器只说"无效的 action"，不说是哪一条。**
 手抄十个 API 名必有一两条对不上。解法是改用前缀通配（`cvm:CreateSecurityGroup*`），

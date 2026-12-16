@@ -96,25 +96,31 @@ tccli tke CreateNodePool --cli-unfold-argument --ClusterId <集群ID> \
 
 ## 阶段 3 · 入口：安全组 + CLB（模块 3 / 6）
 
-> **实测备注（tccli 3.1.222，2026-12 验证）**
+> **实测备注（2026-12 验证，三条证据互证）**
 >
-> 1. 安全组的 CRUD 在 `vpc` 命名空间，但 CAM 权限校验走 `cvm:` 前缀。
->    报错里写 `(cvm:DescribeSecurityGroups)`，命令却必须是 `tccli vpc DescribeSecurityGroups`。
-> 2. `tccli vpc CreateSecurityGroup` 只有 GroupName / GroupDescription / ProjectId / Tags 四个参数，
->    **不接受 --VpcId**，所以它建不出指定 VPC 的安全组。
->    要指定 VPC，走控制台，或核 `tccli vpc CreateSecurityGroupWithPolicies help --detail`。
-> 3. 结论：建组走控制台（2 分钟、3 个），规则用 CLI 批量写——规则才是容易写错的部分。
+> 1. **安全组在腾讯云是地域级资源，不属于任何 VPC。**
+>    官方「资源位置属性」表：sg-xxx 单地域多可用区可用，只能与同一地域的实例关联。
+>    证据：控制台两个入口（CVM / VPC）都没有「所属网络」字段；
+>    `CreateSecurityGroup` 无 VpcId 入参；`SecurityGroup` 响应对象无 VpcId 字段。
+>    （对照：AWS 的安全组属于 VPC。这是两朵云的结构性差异，也是最容易踩的思维惯性。）
+> 2. 安全组的 CRUD 命令在 `vpc` 命名空间，但 CAM 权限校验走 `cvm:` 前缀，
+>    报错写 `(cvm:DescribeSecurityGroups)` 而命令必须是 `tccli vpc DescribeSecurityGroups`。
+> 3. 结论：建组可以用 CLI，不需要控制台。模板选「自定义」= 入站出站全拒绝，正好是安全起点。
 
-**3.1 控制台建三个空安全组**（所属网络必须选 `vpc-truthkit`）
-
-```text
-https://console.cloud.tencent.com/vpc/securitygroup → 新建
-  sg-clb  所属网络 vpc-truthkit  模板：自定义
-  sg-app  所属网络 vpc-truthkit  模板：自定义
-  sg-db   所属网络 vpc-truthkit  模板：自定义
-```
+**3.1 建三个空安全组**（默认全拒绝）
 
 ```bash
+for n in clb app db; do
+  tccli vpc CreateSecurityGroup --cli-unfold-argument --region ap-guangzhou \
+    --GroupName sg-$n --GroupDescription truthkit-$n | python3 -c \
+    'import sys,json;print(json.load(sys.stdin)["SecurityGroup"]["SecurityGroupId"])'
+done
+```
+
+控制台等价操作：安全组 → 新建 → 模板「自定义」→ 名称 sg-clb / sg-app / sg-db → 确定。
+
+```bash
+# 把三条 ID 落盘（替换成真实 ID）
 printf "sg-clb sg-aaaaaaaa\nsg-app sg-bbbbbbbb\nsg-db sg-cccccccc\n" > /tmp/sg.txt
 SG_CLB=$(awk '$1=="sg-clb"{print $2}' /tmp/sg.txt)
 SG_APP=$(awk '$1=="sg-app"{print $2}' /tmp/sg.txt)
@@ -139,7 +145,7 @@ tccli clb CreateLoadBalancer --cli-unfold-argument --LoadBalancerName clb-api \
 
 监听器与健康检查：HTTPS:443，健康检查 5s × 未健康阈值 3 = 摘除窗口 15s；会话保持 = 关；优雅摘除 30s。
 
-**校验**：`tccli vpc DescribeSecurityGroups --region ap-guangzhou` 三条规则里内网那一列必须是 `sg-` 开头；
+**校验**：`tccli vpc DescribeSecurityGroups --region ap-guangzhou` 里内网规则那一列必须是 `sg-` 开头，没有裸 CIDR；
 `tccli clb DescribeTargetHealth` 里后端分布在两个可用区，且摘除窗口 ≤30s（HA-08）。
 
 **考点**：无状态服务必须关会话保持，否则「跨 AZ 高可用」只是纸面配置——一半用户会持续打到同一台 Pod 上。安全组引用安全组，是伸缩不失配的前提。
