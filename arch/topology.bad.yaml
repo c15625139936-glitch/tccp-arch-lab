@@ -1,0 +1,132 @@
+# ============================================================
+# 变异夹具：一份"看起来能跑、考试会挂"的设计
+# 用途：证明 check_arch.py 真的会红，而不是恒真断言。
+# 与 topology.yaml 的差异只有 7 处，每一处对应一条架构断言。
+# ============================================================
+
+meta:
+  project: merchant-truthkit
+  workload: 商家对账 SaaS（单可用区版）
+  region: ap-guangzhou
+  azs: [ap-guangzhou-3]
+  spec_version: "0.9-bad"
+  pattern: 单可用区 + 同步串行
+
+slo:
+  availability_pct: 99.95
+  p99_latency_ms: 800
+  rpo_minutes: 5
+  rto_minutes: 30
+  peak_qps: 240
+  peak_order_events_per_min: 6000
+
+vpc:
+  cidr: 10.20.0.0/16
+  subnets:
+    - {name: pub-a,  az: ap-guangzhou-3, cidr: 10.20.1.0/24,  tier: public}
+    - {name: app-a,  az: ap-guangzhou-3, cidr: 10.20.11.0/24, tier: private}
+    - {name: data-a, az: ap-guangzhou-3, cidr: 10.20.11.0/24, tier: private}   # 缺陷①子网 CIDR 重叠
+
+egress:
+  nat_gateways:
+    - {name: nat-a, az: ap-guangzhou-3, subnet: pub-a}
+  route_tables:
+    - {name: rt-app-a, subnet: app-a, default_via: nat-a}
+
+load_balancer:
+  name: clb-api
+  scheme: public
+  azs: [ap-guangzhou-3]
+  listener: {protocol: HTTPS, port: 443, cert_id: "<你的证书ID>"}
+  health_check: {interval_s: 30, timeout_s: 5, unhealthy_threshold: 5, healthy_threshold: 3}
+  session_persist: true
+  draining_s: 0
+
+compute:
+  tke:
+    cluster: tke-truthkit
+    type: managed
+    network_mode: overlay        # 缺陷②Pod IP 不在 VPC 内，安全组管不到 Pod
+    node_pools:
+      - {name: np-a, az: ap-guangzhou-3, nodes: 4, spec: SA3.MEDIUM4, capacity_qps_per_node: 90}
+  scf:
+    - {name: fn-adapt,  trigger: apigw, memory_mb: 512,  timeout_s: 30,  provisioned_concurrency: 0}
+    - {name: fn-report, trigger: timer, memory_mb: 1024, timeout_s: 120, provisioned_concurrency: 0}
+
+storage:
+  cos:
+    - name: truthkit-raw
+      acl: public-read          # 缺陷③订单原始数据公开读
+      encryption: none
+      versioning: false
+      lifecycle: []             # 缺陷④没有生命周期，冷数据一直按标准存储计费
+    - name: truthkit-report
+      acl: private
+      encryption: SSE-COS
+      versioning: false
+      lifecycle: []
+
+database:
+  tdsql:
+    name: tdsql-truthkit
+    replicas: 1                 # 缺陷⑤单副本，无强同步
+    sync_mode: async
+    azs: [ap-guangzhou-3]
+    backup: {full_daily: true, retention_days: 3, log_bin: false}
+  redis:
+    name: redis-truthkit
+    type: 标准版
+    shards: 1
+    replicas_per_shard: 0
+    azs: [ap-guangzhou-3]
+    ttl_s: 300
+  mongodb:
+    name: mongo-truthkit
+    type: 副本集
+    nodes: 3
+    azs: [ap-guangzhou-3]
+
+messaging:
+  ckafka:
+    - name: truthkit-order-events
+      partitions: 6
+      replication: 1            # 缺陷⑥副本不足，Broker 挂一个就丢
+      min_insync: 1
+      retention_hours: 72
+      partition_key: shop_id    # 缺陷⑦分区键选了热点维度，且丢失单订单顺序语义
+      consumer: {group: truthkit-recon, dedupe_key: null, ordering_key: null, dlq: null}
+    - name: truthkit-dlq
+      partitions: 3
+      replication: 1
+      min_insync: 1
+      retention_hours: 24       # 死信保留比主队列还短
+
+security:
+  cam:
+    roles:
+      - {name: role-recon,  policy: ["*:*"]}
+      - {name: role-report, policy: ["cos:PutObject", "tdsql:Select"]}
+  security_groups:
+    - name: sg-clb
+      ingress: [{proto: tcp, port: 443, source_cidr: 0.0.0.0/0},
+                {proto: tcp, port: 22,  source_cidr: 0.0.0.0/0}]
+      egress:  [{proto: tcp, port: 8080, dest_group: sg-app}]
+    - name: sg-app
+      ingress: [{proto: tcp, port: 8080, source_cidr: 0.0.0.0/0}]
+      egress:  [{proto: tcp, port: 3306, dest_cidr: 0.0.0.0/0}]
+    - name: sg-db
+      ingress: [{proto: tcp, port: 3306, source_cidr: 10.0.0.0/8}]
+      egress:  []
+  edge:
+    edgeone: {enabled: false, ddos: none, waf: false, static_cache_ttl_s: 0}
+  data_protection:
+    classify: {}
+    dlp: {enabled: false, action: none}
+    audit_log_retention_days: 15
+
+observability:
+  tcop:
+    apm: {enabled: false, tail_sampling: {error_always: false, slow_p99: false, sample_rate_pct: 0}}
+    prometheus: {enabled: true, scrape_interval_s: 15}
+    alerts:
+      - {name: CPU 高, expr: cpu > 90, channel: [sms]}

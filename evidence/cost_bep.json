@@ -1,0 +1,12 @@
+{
+ "base_machines": 6,
+ "burst_machines": 4,
+ "burst_hours_per_day": 3,
+ "machine_hours_per_month": {
+  "all_ondemand": 4740,
+  "all_reserved": 7300,
+  "hybrid_baseline": 4380
+ },
+ "hybrid_breakeven_discount": 0.1233,
+ "note": "单价未写死：结论只依赖折扣比与利用率，代控制台实价即成立"
+}

@@ -1,0 +1,151 @@
+# ============================================================
+# TCCP 实战：merchant-truthkit 的云上架构声明（唯一事实源）
+# 业务载体：商家对账 SaaS —— 订单事件 → 对账计算 → 诊断报告
+# 所有断言、仿真、成本模型、tccli 开通脚本都从这里读取。
+# 改这里 = 改架构设计；run_all.sh 会把影响立刻算出来。
+# ============================================================
+
+meta:
+  project: merchant-truthkit
+  workload: 商家对账 SaaS（订单事件摄取 → 口径对账 → 诊断报告）
+  region: ap-guangzhou
+  azs: [ap-guangzhou-3, ap-guangzhou-4]
+  spec_version: "1.0"
+  # 课程 1.1 点名电商场景：流量突发、延迟敏感、对可用区要求高
+  pattern: 突发流量 + 多可用区
+
+slo:
+  availability_pct: 99.95        # 月度允许 21.6 分钟不可用
+  p99_latency_ms: 800
+  rpo_minutes: 5                 # 最多丢 5 分钟数据
+  rto_minutes: 30                # 30 分钟内恢复
+  peak_qps: 240                  # 报告查询峰值
+  peak_order_events_per_min: 6000
+
+vpc:
+  cidr: 10.20.0.0/16
+  subnets:
+    - {name: pub-a,  az: ap-guangzhou-3, cidr: 10.20.1.0/24,  tier: public}
+    - {name: pub-b,  az: ap-guangzhou-4, cidr: 10.20.2.0/24,  tier: public}
+    - {name: app-a,  az: ap-guangzhou-3, cidr: 10.20.11.0/24, tier: private}
+    - {name: app-b,  az: ap-guangzhou-4, cidr: 10.20.12.0/24, tier: private}
+    - {name: data-a, az: ap-guangzhou-3, cidr: 10.20.21.0/24, tier: private}
+    - {name: data-b, az: ap-guangzhou-4, cidr: 10.20.22.0/24, tier: private}
+
+egress:
+  nat_gateways:
+    - {name: nat-a, az: ap-guangzhou-3, subnet: pub-a}
+    - {name: nat-b, az: ap-guangzhou-4, subnet: pub-b}
+  route_tables:
+    - {name: rt-app-a, subnet: app-a, default_via: nat-a}
+    - {name: rt-app-b, subnet: app-b, default_via: nat-b}
+
+load_balancer:
+  name: clb-api
+  scheme: public
+  azs: [ap-guangzhou-3, ap-guangzhou-4]
+  listener: {protocol: HTTPS, port: 443, cert_id: "<你的证书ID>"}
+  health_check: {interval_s: 5, timeout_s: 2, unhealthy_threshold: 3, healthy_threshold: 2}
+  session_persist: false          # 对账服务无状态，关会话保持才能真均衡
+  draining_s: 30
+
+compute:
+  tke:
+    cluster: tke-truthkit
+    type: managed
+    network_mode: VPC-CNI         # Pod 拿到 VPC 可路由 IP，安全组才能直接管 Pod
+    node_pools:
+      - {name: np-a, az: ap-guangzhou-3, nodes: 3, spec: SA3.MEDIUM4, capacity_qps_per_node: 90}
+      - {name: np-b, az: ap-guangzhou-4, nodes: 3, spec: SA3.MEDIUM4, capacity_qps_per_node: 90}
+  scf:
+    - {name: fn-adapt,  trigger: apigw, memory_mb: 512,  timeout_s: 30,  provisioned_concurrency: 5, dlq: truthkit-dlq}
+    - {name: fn-report, trigger: timer, memory_mb: 1024, timeout_s: 120, provisioned_concurrency: 0, dlq: truthkit-dlq}
+
+storage:
+  cos:
+    - name: truthkit-raw
+      acl: private
+      encryption: SSE-COS
+      versioning: true
+      lifecycle:
+        - {after_days: 30,  action: transition, storage_class: STANDARD_IA}
+        - {after_days: 90,  action: transition, storage_class: ARCHIVE}
+        - {after_days: 365, action: expiration}
+    - name: truthkit-report
+      acl: private
+      encryption: SSE-COS
+      versioning: false
+      lifecycle:
+        - {after_days: 180, action: transition, storage_class: STANDARD_IA}
+        - {after_days: 730, action: expiration}
+
+database:
+  tdsql:
+    name: tdsql-truthkit
+    replicas: 2                   # 一主两备
+    sync_mode: strong             # 强同步：金融级，宁可写慢也不丢
+    azs: [ap-guangzhou-3, ap-guangzhou-4]
+    backup: {full_daily: true, retention_days: 7, log_bin: true}
+  redis:
+    name: redis-truthkit
+    type: 集群版
+    shards: 3
+    replicas_per_shard: 1
+    azs: [ap-guangzhou-3, ap-guangzhou-4]   # 主从跨 AZ
+    ttl_s: 300
+  mongodb:
+    name: mongo-truthkit
+    type: 副本集
+    nodes: 3
+    azs: [ap-guangzhou-3, ap-guangzhou-4]
+
+messaging:
+  ckafka:
+    - name: truthkit-order-events
+      partitions: 6
+      replication: 3
+      min_insync: 2
+      retention_hours: 72
+      partition_key: order_id     # 正确性参数，不只是性能参数
+      consumer: {group: truthkit-recon, dedupe_key: event_id, ordering_key: order_id, dlq: truthkit-dlq}
+    - name: truthkit-dlq
+      partitions: 3
+      replication: 3
+      min_insync: 2
+      retention_hours: 168
+      partition_key: order_id
+
+security:
+  cam:
+    roles:
+      - {name: role-recon,  policy: ["cos:GetObject", "ckafka:Consume", "tdsql:Select", "tdsql:Insert"]}
+      - {name: role-report, policy: ["cos:PutObject", "tdsql:Select"]}
+  security_groups:
+    - name: sg-clb
+      ingress: [{proto: tcp, port: 443, source_cidr: 0.0.0.0/0}]
+      egress:  [{proto: tcp, port: 8080, dest_group: sg-app}]
+    - name: sg-app
+      ingress: [{proto: tcp, port: 8080, source_group: sg-clb}]
+      egress:  [{proto: tcp, port: 3306, dest_group: sg-db},
+                {proto: tcp, port: 6379, dest_group: sg-db},
+                {proto: tcp, port: 9092, dest_group: sg-db}]
+    - name: sg-db
+      ingress: [{proto: tcp, port: 3306, source_group: sg-app},
+                {proto: tcp, port: 6379, source_group: sg-app},
+                {proto: tcp, port: 9092, source_group: sg-app}]
+      egress:  []
+  edge:
+    edgeone: {enabled: true, ddos: adaptive, waf: true, static_cache_ttl_s: 86400}
+  data_protection:
+    classify: {PII: [手机号, 收货地址], business: [GMV, 订单明细]}
+    dlp: {enabled: true, action: mask_and_log}
+    audit_log_retention_days: 180
+
+observability:
+  tcop:
+    apm: {enabled: true, tail_sampling: {error_always: true, slow_p99: true, sample_rate_pct: 5}}
+    prometheus: {enabled: true, scrape_interval_s: 15}
+    alerts:
+      - {name: 口径指纹漂移, expr: policy_fp_change, channel: [sms, wecom]}
+      - {name: 消费者积压,   expr: consumer_lag > 60000 for 5m, channel: [sms]}
+      - {name: 可用区流量归零, expr: az_traffic == 0 for 1m, channel: [sms, phone]}

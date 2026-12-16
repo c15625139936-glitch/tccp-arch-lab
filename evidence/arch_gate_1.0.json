@@ -1,0 +1,189 @@
+{
+ "spec": "1.0",
+ "results": [
+  {
+   "domain": "高可用",
+   "id": "HA-01",
+   "desc": "private 层子网覆盖 ≥2 个可用区",
+   "ok": true,
+   "detail": "private: 2 AZ ['ap-guangzhou-3', 'ap-guangzhou-4']"
+  },
+  {
+   "domain": "高可用",
+   "id": "HA-01",
+   "desc": "public 层子网覆盖 ≥2 个可用区",
+   "ok": true,
+   "detail": "public: 2 AZ ['ap-guangzhou-3', 'ap-guangzhou-4']"
+  },
+  {
+   "domain": "高可用",
+   "id": "HA-02",
+   "desc": "CLB 至少跨 2 个可用区",
+   "ok": true,
+   "detail": "['ap-guangzhou-3', 'ap-guangzhou-4']"
+  },
+  {
+   "domain": "高可用",
+   "id": "HA-03",
+   "desc": "应用节点池跨 ≥2 AZ 且都在地域可用区内",
+   "ok": true,
+   "detail": "['ap-guangzhou-3', 'ap-guangzhou-4']"
+  },
+  {
+   "domain": "高可用",
+   "id": "HA-04",
+   "desc": "单可用区整体故障后剩余容量仍 ≥ 峰值 QPS",
+   "ok": true,
+   "detail": "N-1 容量 270 qps vs 峰值 240 qps（余量 +30）"
+  },
+  {
+   "domain": "高可用",
+   "id": "HA-05",
+   "desc": "TDSQL 副本 ≥2 且为强同步",
+   "ok": true,
+   "detail": "replicas=2 sync=strong"
+  },
+  {
+   "domain": "高可用",
+   "id": "HA-06",
+   "desc": "Redis 主从跨可用区部署",
+   "ok": true,
+   "detail": "['ap-guangzhou-3', 'ap-guangzhou-4']"
+  },
+  {
+   "domain": "高可用",
+   "id": "HA-07",
+   "desc": "备份能支撑 RPO≤5min（需 binlog + 保留 ≥7 天）",
+   "ok": true,
+   "detail": "log_bin=True retention=7d"
+  },
+  {
+   "domain": "高可用",
+   "id": "HA-08",
+   "desc": "健康检查摘除窗口 ≤30s",
+   "ok": true,
+   "detail": "5s×3 = 15s"
+  },
+  {
+   "domain": "分层解耦",
+   "id": "DE-01",
+   "desc": "存在异步边界（撮合与计算之间隔了消息队列）",
+   "ok": true,
+   "detail": "1 个业务 topic"
+  },
+  {
+   "domain": "分层解耦",
+   "id": "DE-02",
+   "desc": "每个消费者都声明了去重键（at-least-once 必须配幂等）",
+   "ok": true,
+   "detail": "['event_id']"
+  },
+  {
+   "domain": "分层解耦",
+   "id": "DE-03",
+   "desc": "分区键 == 保序键（保序键必须是业务主键，不是热点维度）",
+   "ok": true,
+   "detail": "[('order_id', 'order_id')]"
+  },
+  {
+   "domain": "分层解耦",
+   "id": "DE-04",
+   "desc": "每个消费者都挂了存在的死信队列",
+   "ok": true,
+   "detail": "dlq 必须已在同一集群创建"
+  },
+  {
+   "domain": "分层解耦",
+   "id": "DE-05",
+   "desc": "死信保留时间 > 主队列（否则毒消息还没查就过期）",
+   "ok": true,
+   "detail": "retention 对比"
+  },
+  {
+   "domain": "分层解耦",
+   "id": "DE-06",
+   "desc": "副本 ≥3 且 min.insync.replicas ≥2",
+   "ok": true,
+   "detail": "[('truthkit-order-events', 3, 2), ('truthkit-dlq', 3, 2)]"
+  },
+  {
+   "domain": "高性能",
+   "id": "PF-01",
+   "desc": "Redis 分片 ≥3（可水平扩，不靠单实例硬扛）",
+   "ok": true,
+   "detail": "shards=3"
+  },
+  {
+   "domain": "高性能",
+   "id": "PF-02",
+   "desc": "每个 COS 桶都有转档 + 过期策略",
+   "ok": true,
+   "detail": "生命周期不是可选项"
+  },
+  {
+   "domain": "高性能",
+   "id": "PF-03",
+   "desc": "P99 ≤800ms 的同步函数必须开预置并发",
+   "ok": true,
+   "detail": "[('fn-adapt', 5)]"
+  },
+  {
+   "domain": "云原生",
+   "id": "CN-01",
+   "desc": "TKE 使用 VPC-CNI（Pod IP 在 VPC 内，安全组才能管到 Pod）",
+   "ok": true,
+   "detail": "VPC-CNI"
+  },
+  {
+   "domain": "安全合规",
+   "id": "SE-01",
+   "desc": "公网入站只开放 443",
+   "ok": true,
+   "detail": "ok"
+  },
+  {
+   "domain": "安全合规",
+   "id": "SE-02",
+   "desc": "内网互访引用安全组而非裸 IP/CIDR（伸缩时不失配）",
+   "ok": true,
+   "detail": "ok"
+  },
+  {
+   "domain": "安全合规",
+   "id": "SE-03",
+   "desc": "COS 桶全部私有读 + 服务端加密",
+   "ok": true,
+   "detail": "[('truthkit-raw', 'private', 'SSE-COS'), ('truthkit-report', 'private', 'SSE-COS')]"
+  },
+  {
+   "domain": "安全合规",
+   "id": "SE-04",
+   "desc": "CAM 角色无通配 *:*",
+   "ok": true,
+   "detail": "ok"
+  },
+  {
+   "domain": "安全合规",
+   "id": "SE-05",
+   "desc": "VPC 子网 CIDR 互不重叠",
+   "ok": true,
+   "detail": "ok"
+  },
+  {
+   "domain": "安全合规",
+   "id": "SE-06",
+   "desc": "数据分级 + DLP + 审计日志 ≥180 天",
+   "ok": true,
+   "detail": "classify=2 dlp=True audit=180d"
+  },
+  {
+   "domain": "安全合规",
+   "id": "SE-07",
+   "desc": "EdgeOne 开启 WAF 与 DDoS 防护",
+   "ok": true,
+   "detail": "waf=True ddos=adaptive"
+  }
+ ],
+ "failed": [],
+ "total": 26
+}

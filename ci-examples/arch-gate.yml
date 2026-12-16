@@ -1,0 +1,36 @@
+# 复制到 .github/workflows/arch-gate.yml 后提交。
+# 作用：任何一个 PR 改动 arch/topology.yaml，都必须过 26 条断言；
+#      同时跑一次变异测试，确保闸门没有退化成恒真断言。
+name: arch-gate
+
+on:
+  push:
+    paths: ["arch/**", "sim/**", "cost/**", ".github/workflows/arch-gate.yml"]
+  pull_request:
+    paths: ["arch/**"]
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - name: 设计版必须全绿
+        run: python3 -B arch/check_arch.py arch/topology.yaml
+      - name: 变异版必须红（防恒真）
+        run: |
+          if python3 -B arch/check_arch.py arch/topology.bad.yaml; then
+            echo "::error::坏设计通过了闸门，断言退化为恒真"; exit 1
+          fi
+      - name: 故障演练与成本模型可跑通
+        run: |
+          python3 -B sim/failover.py arch/topology.yaml
+          python3 -B sim/eda.py
+          python3 -B cost/bep.py arch/topology.yaml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evidence
+          path: evidence/

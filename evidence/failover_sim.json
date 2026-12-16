@@ -1,0 +1,73 @@
+{
+ "target_availability_pct": 99.95,
+ "budget_s": 1296.0,
+ "capacity": {
+  "total_qps": 540,
+  "lost_az": "ap-guangzhou-3",
+  "remain_qps": 270,
+  "peak_qps": 240,
+  "headroom_pct": 12.5
+ },
+ "rows": [
+  {
+   "scenario": "S1 被动健康检查（现状配置）",
+   "note": "HC 5s×3",
+   "window_s": 15,
+   "error_rate_pct": 50.0,
+   "equiv_outage_s": 7.5,
+   "budget_burn_pct": 0.58,
+   "failovers_per_month": 172,
+   "healthy_az_load_qps": 120.0,
+   "healthy_az_util_pct": 44.0,
+   "verdict": "PASS"
+  },
+  {
+   "scenario": "S2 S1 + 客户端重试 1 次",
+   "note": "重试换成功率，代价是流量放大",
+   "window_s": 15,
+   "error_rate_pct": 25.0,
+   "equiv_outage_s": 3.8,
+   "budget_burn_pct": 0.29,
+   "failovers_per_month": 345,
+   "healthy_az_load_qps": 240.0,
+   "healthy_az_util_pct": 89.0,
+   "verdict": "PASS"
+  },
+  {
+   "scenario": "S3 S2 + 主动摘除（先摘流量再关机）",
+   "note": "演练/变更时先 deregister，检测窗口压到 2s",
+   "window_s": 2,
+   "error_rate_pct": 25.0,
+   "equiv_outage_s": 0.5,
+   "budget_burn_pct": 0.04,
+   "failovers_per_month": 2591,
+   "healthy_az_load_qps": 240.0,
+   "healthy_az_util_pct": 89.0,
+   "verdict": "PASS"
+  },
+  {
+   "scenario": "S4 重试 2 次（想更快兜住）",
+   "note": "看会不会压垮剩余 AZ",
+   "window_s": 2,
+   "error_rate_pct": 12.5,
+   "equiv_outage_s": 0.2,
+   "budget_burn_pct": 0.02,
+   "failovers_per_month": 5183,
+   "healthy_az_load_qps": 360.0,
+   "healthy_az_util_pct": 133.0,
+   "verdict": "重试风暴"
+  },
+  {
+   "scenario": "S5 单可用区（变异设计）",
+   "note": "AZ 掉了只能等人工恢复",
+   "window_s": 1800,
+   "error_rate_pct": 100.0,
+   "equiv_outage_s": 1800.0,
+   "budget_burn_pct": 138.89,
+   "failovers_per_month": 0,
+   "healthy_az_load_qps": 0,
+   "healthy_az_util_pct": 0.0,
+   "verdict": "超预算"
+  }
+ ]
+}
