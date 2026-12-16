@@ -61,9 +61,8 @@ services:
     networks:
       - az-a
       - az-b
-    depends_on:
-      pg-standby-init:
-        condition: service_completed_successfully
+    # 刻意不写 depends_on: service_completed_successfully —— 它会让 `up -d` 整体
+    # 阻塞且零输出，卡住时只能看到一个 300s 超时。顺序由 measure.py 显式控制。
 
   # 压测端：pgbench 直连主库，16 个连接、自动提交，每个事务就是一条"对账流水"。
   load-pg:

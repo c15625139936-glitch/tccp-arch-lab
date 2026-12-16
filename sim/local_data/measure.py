@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -39,6 +40,7 @@ COMPOSE = ["docker", "compose", "-f", os.path.join(HERE, "docker-compose.yml")]
 
 C_PRIMARY = "ld-pg-primary"
 C_STANDBY = "ld-pg-standby"
+C_INIT = "ld-pg-standby-init"
 C_RP = "ld-redis-primary"
 C_RR = "ld-redis-replica"
 
@@ -60,12 +62,42 @@ LAG_SQL = (
 # ── 进程与容器 ────────────────────────────────────────────────────────────
 
 def dc(*args, check=True, timeout=300):
-    p = subprocess.run(COMPOSE + list(args), capture_output=True,
-                       text=True, timeout=timeout)
+    try:
+        p = subprocess.run(COMPOSE + list(args), capture_output=True,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            "docker compose %s 超过 %ss 没返回。最常见的两个原因：\n"
+            "  1) 首次拉镜像太慢（Docker Hub 在国内可能被限速）——先手动 docker pull postgres:16-alpine 看看速率\n"
+            "  2) 某个容器卡在依赖等待——docker ps -a 看谁还是 running/created"
+            % (" ".join(args), timeout))
     if check and p.returncode != 0:
         raise RuntimeError("docker compose %s 失败:\n%s%s"
                            % (" ".join(args), p.stdout.strip(), p.stderr.strip()))
     return p
+
+
+def dc_stream(*args, timeout=900):
+    """把 compose 命令的输出实时打到终端。只用于拉镜像这类慢且需要可见性的操作：
+    capture_output 会把下载进度全吞掉，卡住时你分不清是网络慢还是逻辑挂死。"""
+    print("    $ docker compose %s" % " ".join(args))
+    p = subprocess.Popen(COMPOSE + list(args), stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, bufsize=1)
+    # 读 stdout 是阻塞的，超时只能靠看门狗线程强杀，否则一条输出都没有时会永久卡住
+    watchdog = threading.Timer(timeout, p.kill)
+    watchdog.start()
+    try:
+        for line in p.stdout:
+            line = line.rstrip()
+            if line:
+                print("      " + line[:160])
+        p.wait(timeout=30)
+    finally:
+        watchdog.cancel()
+        if p.poll() is None:
+            p.kill()
+    if p.returncode != 0:
+        raise RuntimeError("docker compose %s 失败（exit=%s）" % (" ".join(args), p.returncode))
 
 
 class SqlError(RuntimeError):
@@ -146,6 +178,41 @@ def check_latency(nclients, tps):
     return nclients * 1000.0 / tps
 
 
+def container_state(name):
+    """返回 (Status, ExitCode)，容器不存在返回 (None, None)。"""
+    p = subprocess.run(["docker", "inspect", "-f",
+                        "{{.State.Status}}|{{.State.ExitCode}}", name],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        return None, None
+    st, code = p.stdout.strip().split("|")
+    return st, int(code)
+
+
+def run_one_shot(name, timeout, what):
+    """起一个一次性容器并在主进程里等它退出，边等边报进度。
+
+    为什么不用 compose 的 `depends_on: service_completed_successfully`：
+    那玩意会让 `up -d` 整体阻塞，且不输出任何东西。一旦被依赖的容器卡住，
+    你只能看到一个 300 秒的 TimeoutExpired，既不知道卡在谁身上也不知道为什么。
+    在这里自己等，进度可见、失败能把日志打出来。
+    """
+    dc("up", "-d", name, timeout=120)
+    t0, last_note = time.time(), 0.0
+    while time.time() - t0 < timeout:
+        st, code = container_state(what)
+        if st == "exited":
+            return code, round(time.time() - t0, 2)
+        if st is None:
+            raise RuntimeError("容器 %s 不存在，compose 没把它建起来" % what)
+        el = time.time() - t0
+        if el - last_note >= 10:
+            print("     …%s进行中 %.0fs（容器状态 %s）" % (name, el, st))
+            last_note = el
+        time.sleep(1)
+    raise RuntimeError("%s 超过 %ss 仍未退出（状态 %s）" % (what, timeout, container_state(what)[0]))
+
+
 def parse_pgbench(text):
     tps = lat = None
     m = re.search(r"tps = ([\d.]+)", text)
@@ -166,11 +233,29 @@ def streaming_state():
 
 def bootstrap_pg(sync):
     dc("down", "-v", check=False, timeout=180)
-    print("  启动 pg-primary / pg-standby-init / pg-standby …")
-    dc("up", "-d", "pg-primary", "pg-standby")
+
+    print("  [1/4] 拉镜像（首次可能几分钟）…")
+    dc_stream("pull", "pg-primary")
+
+    print("  [2/4] 启动主库…")
+    dc("up", "-d", "pg-primary", timeout=180)
     wait_until(lambda: psql(C_PRIMARY, "SELECT 1") == "1", 150, "主库可连接", 1.0)
+    print("        主库就绪")
+
+    print("  [3/4] pg_basebackup 拉基线到从库…")
+    code, took = run_one_shot("pg-standby-init", 240, C_INIT)
+    if code != 0:
+        log = dc("logs", "pg-standby-init", check=False).stdout
+        print("        ---- pg-standby-init 日志 ----")
+        print("\n".join(log.splitlines()[-25:]))
+        print("        ------------------------------")
+        raise RuntimeError("从库基线失败，exit=%s" % code)
+    print("        基线完成，耗时 %.1fs" % took)
+
+    print("  [4/4] 启动从库并等它进入 streaming…")
+    dc("up", "-d", "pg-standby", timeout=180)
     wait_until(streaming_state, 150, "从库进入 streaming", 1.0)
-    print("  复制状态: streaming")
+    print("        复制状态: streaming")
     if sync:
         psql(C_PRIMARY, "ALTER SYSTEM SET synchronous_standby_names = '*'")
         psql(C_PRIMARY, "SELECT pg_reload_conf()")
@@ -364,6 +449,7 @@ def redis_info(container, section):
 def act_redis():
     print("\n=== C. Redis 内存主从（异步复制，AOF 关闭）===")
     dc("down", "-v", check=False, timeout=180)
+    dc_stream("pull", "redis-primary")
     dc("up", "-d", "redis-primary", "redis-replica")
     wait_until(lambda: redis_info(C_RR, "replication").get("master_link_status") == "up",
                90, "redis 主从链路 up", 0.5)

@@ -106,6 +106,23 @@ bash sim/local_data/down.sh
 
 约束：**不要**在 `measure.py` 跑的时候另开一个终端执行 `docker compose down`，会把采样打断。中途 Ctrl-C 后手动 `down.sh`。
 
+`measure.py` 会打 `[1/4] … [4/4]` 的进度，卡在哪一步就说明问题在哪一层——这是刻意设计的：第一版用 `depends_on: service_completed_successfully` 让 compose 自己等基线容器，结果 `up -d` 整体阻塞、零输出，卡了三分钟后只能看到一个 `TimeoutExpired`，既不知道卡在谁身上也不知道为什么。现在顺序由脚本显式控制，每一步都有进度。
+
+## 卡住了怎么查
+
+| 卡在 | 原因 | 怎么办 |
+|---|---|---|
+| `[1/4] 拉镜像` | Docker Hub 被限速 | 另开终端 `docker pull postgres:16-alpine` 看速率；国内配镜像加速器 |
+| `[3/4] 基线` | `pg_basebackup` 失败，日志会直接打出来 | 见下 |
+| `[4/4] 从库` | 从库起不来 | `docker compose -f sim/local_data/docker-compose.yml logs pg-standby` |
+
+`[3/4]` 最常见的两类报错，都是主库初始化脚本没跑：
+
+- `no pg_hba.conf entry for replication connection` —— 复制用的 `pg_hba` 行没加上
+- `password authentication failed for user "repl"` —— `repl` 角色不存在
+
+两者都说明 `pg-init.sh` 没在空数据目录上执行过。先 `bash sim/local_data/down.sh` 把具名卷清掉（必须带 `-v`），再重跑。
+
 ## 五个测量陷阱
 
 1. **时钟**：容器与宿主共享内核时钟（macOS 上是 Docker Desktop VM 与宿主同步），所以 `kill_epoch`（宿主 Python）与 `max(ts)`（容器内 `clock_timestamp()`）可以直接相减，误差在毫秒级。这就是为什么 `ledger.ts` 用 `clock_timestamp()` 而不是 `now()`——后者返回的是**事务开始时间**，长事务下会把窗口算小。
