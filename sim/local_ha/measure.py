@@ -166,6 +166,8 @@ class Load:
         self.fail = 0
         self.threads = []
         self.hangs = []      # (相对起始时刻, 耗时ms)：挂住是从第几秒开始的
+        self.times = []      # 每个请求的发出时刻（相对起始）
+        self.t_fault = None  # 故障触发时刻（相对起始）
         self.t_start = None
         self.t_stop = None
 
@@ -182,6 +184,7 @@ class Load:
             with self.lock:
                 self.total += 1
                 self.lat.append(ms)
+                self.times.append(t0 - (self.t_start or t0))
                 if not ok:
                     self.fail += 1
                 if ms >= 25000:
@@ -193,6 +196,10 @@ class Load:
             t = threading.Thread(target=self._worker, daemon=True)
             t.start()
             self.threads.append(t)
+
+    def mark_fault(self):
+        with self.lock:
+            self.t_fault = time.time() - (self.t_start or time.time())
 
     def stop(self):
         self.stop_flag = True
@@ -210,6 +217,18 @@ class Load:
         p50 = lat[len(lat) // 2]
         p95 = lat[int(len(lat) * 0.95)] if len(lat) > 1 else lat[0]
         slow = sum(1 for x in lat if x >= self.timeout_s * 1000 * 0.95)
+        with self.lock:
+            times, tf = list(self.times), self.t_fault
+        per_sec = [0] * (int(elapsed) + 1)
+        for t in times:
+            i = int(t)
+            if 0 <= i < len(per_sec):
+                per_sec[i] += 1
+        # 故障后稳态：只看 t >= 故障触发 + 3s（跳过刚踩雷那一下）到压测端排空
+        post_fault_rps = None
+        if tf is not None and elapsed - (tf + 3.0) > 1:
+            n = sum(1 for t in times if t >= tf + 3.0)
+            post_fault_rps = round(n / (elapsed - (tf + 3.0)), 1)
         hung = sum(1 for x in lat if x >= 25000)
         return {
             "clients": self.clients,
@@ -223,6 +242,9 @@ class Load:
             "client_timeout_hits": slow,
             "hung_over_25s": hung,
             "hangs": sorted(self.hangs)[:40],
+            "per_sec_rps": per_sec,
+            "post_fault_rps": post_fault_rps,
+            "t_fault_s": None if self.t_fault is None else round(self.t_fault, 1),
             "client_timeout_s": self.timeout_s,
             "elapsed_s": round(elapsed, 1),
         }
@@ -259,6 +281,7 @@ def run_case(mode):
     print("触发故障 →")
     try:
         break_target(mode)
+        load.mark_fault()
         hit, tl_down, t_down = watch("DOWN", timeout=90)
         time.sleep(2)
         load.stop()
@@ -304,6 +327,13 @@ def run_case(mode):
         print("              其中 %d 次挂满 25s 以上（第 %.1fs ~ %.1fs 之间发出，"
               "≈ 并发数 %d）" % (client["hung_over_25s"], min(hs), max(hs), client["clients"]))
         print("              请求已经发出去了，retries/redispatch 对已发出的请求无效")
+    ps = client.get("per_sec_rps") or []
+    if ps:
+        print("              逐秒 rps（故障在第 %.1fs 触发）：" % (client["t_fault_s"] or 0))
+        print("                " + " ".join(str(v) for v in ps))
+    if client.get("post_fault_rps") is not None and base_rps > 0:
+        print("              故障后稳态：%.1f rps = 基线的 %.0f%%（去掉刚踩雷的 3s）"
+              % (client["post_fault_rps"], 100.0 * client["post_fault_rps"] / base_rps))
     if client["rps"] and base_rps > 0:
         ideal = client["clients"] * 1000.0 / max(client["p50_ms"], 0.1)
         print("              按 p50 推算 %d 并发本应能跑 %.0f rps，实测 %.0f rps（%.0f%%）"
@@ -397,11 +427,15 @@ def main():
 
     if len(results) > 1:
         print("\n" + "=" * 58)
-        print("%-10s %9s %9s %8s %10s %10s" % ("故障形态", "摘除窗口", "完全摘除", "失败率", "吞吐(基线%)", "最大延迟"))
+        print("%-10s %8s %8s %7s %14s %9s %9s"
+              % ("故障形态", "摘除窗口", "完全摘除", "失败率", "故障后稳态", "整轮均值", "最大延迟"))
         for r in results:
             c = r["client"]
-            print("%-10s %8ss %8ss %7s%% %9.1f rps %8sms"
+            pf = c.get("post_fault_rps")
+            base = r.get("baseline_rps") or 0
+            print("%-10s %7ss %7ss %6s%% %8.0f rps %3.0f%% %6.0f rps %8sms"
                   % (r["mode"], r["window_s"], r["removed_s"], c["fail_pct"],
+                     pf or 0, (100.0 * (pf or 0) / base) if base else 0,
                      c["rps"] or 0, c["max_ms"]))
         if len(results) == 2 and results[0]["window_s"] and results[1]["window_s"]:
             r, d = results[0], results[1]
