@@ -21,6 +21,7 @@ CKafka 给你 at-least-once + 仅分区内有序，剩下的事（去重、保�
 |---|---|---|
 | `arch/topology.yaml` | 整套架构长什么样（唯一事实源，改这里等于改设计） | 2–9, 13 |
 | `arch/check_arch.py` | 这个设计有没有硬伤（26 条断言，对应五大考查领域） | 考试五大领域 |
+| `arch/sg_matrix.py` | 云端建成的安全组规则矩阵对不对（SE-01 / SE-02 真机版） | 模块 3 / 6 |
 | `sim/failover.py` | 掉一个可用区会死多少 | 2, 3, 13 |
 | `sim/eda.py` | 消息乱序和重复会算错多少钱 | 9 |
 | `cost/bep.py` | 预留到底省不省，省到哪一步为止 | 2, 8, 13 |
@@ -153,6 +154,7 @@ arch/test_miniyaml.py     自研解析器 vs pyyaml 一致性自检
 arch/topology.yaml        架构声明（唯一事实源）
 arch/topology.bad.yaml    变异夹具：7 处典型新手错
 arch/check_arch.py        26 条架构断言，五大领域
+arch/sg_matrix.py         真机验收安全组规则矩阵（需 tccli 凭据）
 arch/plan.py              从声明生成开通手册
 arch/runbook.md           开通手册（生成物，勿手改）
 sim/failover.py           多可用区故障演练
