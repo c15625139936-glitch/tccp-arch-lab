@@ -174,6 +174,7 @@ arch/topology.bad.yaml    变异夹具：7 处典型新手错
 arch/check_arch.py        26 条架构断言，五大领域
 arch/sg_matrix.py         真机验收安全组规则矩阵（需 tccli 凭据）
 sim/local_ha/             本地同构 HA 演练：haproxy 摘除窗口实测（HA-08）
+sim/local_k8s/            本地 K8s 演练：kind 双节点池 + HPA + 跨 AZ 迁移
 arch/plan.py              从声明生成开通手册
 arch/runbook.md           开通手册（生成物，勿手改）
 sim/failover.py           多可用区故障演练

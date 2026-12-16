@@ -1,0 +1,15 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: tccp
+nodes:
+  - role: control-plane
+    labels:
+      topology.kubernetes.io/zone: mgmt
+  - role: worker
+    labels:
+      topology.kubernetes.io/zone: az-a
+      pool: pool-a
+  - role: worker
+    labels:
+      topology.kubernetes.io/zone: az-b
+      pool: pool-b
