@@ -6,42 +6,56 @@ haproxy 当 LB，4 个 nginx 当后端，分处两个 Docker 网络（模拟两�
 | 设计项 | 本演练 |
 |---|---|
 | 健康检查间隔 | `inter 5s` |
-| 检查超时 | `timeout check 5s` |
+| 检查超时 | `timeout connect 2s` / `timeout check 5s`（两档，见下） |
 | 不健康阈值 | `fall 3` |
 | 健康阈值 | `rise 2` |
 | 两个可用区 | `az-a` / `az-b` 两个 /24 网段 |
-| 对账 | `sim/failover.py` 的 S1/S2 场景（模型已按实测改为 14s / 20s 两档） |
+| 对账 | `sim/failover.py` 的 S1/S2/S2' 场景（模型取 L7 20s / L3 14s 两档） |
 
 用法：
 
 ```bash
-python3 sim/local_ha/measure.py                 # 两种故障形态都跑，对着看
-python3 sim/local_ha/measure.py --mode drop     # 只跑黑洞
+python3 sim/local_ha/measure.py                 # 三种形态全跑（默认 all）
+python3 sim/local_ha/measure.py --mode drop     # 只跑某一种
 python3 sim/local_ha/measure.py --keep          # 跑完不清理
 docker compose -f sim/local_ha/docker-compose.yml down -v
 ```
 
-## 为什么要跑两种故障形态
+## 为什么要跑三种故障形态
 
 摘除窗口不是一个数，它跟**后端怎么坏**绑定。同样是 `inter 5s fall 3`：
 
 | 形态 | 制造方式 | 一次检查多久才算失败 | 实测周期 | 实测窗口 |
 |---|---|---|---|---|
+| `rst` | `docker exec app-a1 nginx -s stop`，**容器活着、端口关闭** | 立即 ECONNREFUSED，毫秒级 | ~5.0s | **待实测**（预期 ≈10s） |
 | `stop` | `docker compose stop`，容器退出 | 等满 `timeout connect 2s`（SYN 没人应答） | 7.0s | **14.0s** |
-| `drop` | `docker compose pause`，进程冻住 | 等满 `timeout check 5s`（TCP 通，HTTP 不回应） | 10.1s | **20.1s**（多轮 20.0~20.2） |
+| `drop` | `docker compose pause`，进程冻住 | 等满 `timeout check 5s`（TCP 通，HTTP 不回应） | 10.1s | **20.1s** |
+
+三档正好对上三种坏法：端口关掉 / 容器没了 / 进程冻住。这也是容器启动方式必须改的原因——
+`nginx:alpine` 默认把 nginx 当 PID 1，nginx 一退容器就没了，那还是 L3 黑洞。现在 PID 1 是一个 sh：
+
+```yaml
+command: ["sh", "-c", "nginx -g 'daemon off;' & wait $!; exec sleep infinity"]
+```
+
+nginx 退出后 sh 继续 `sleep`，**容器活着、IP 还在、端口关闭**，SYN 才会收到 RST。
+恢复也只能在容器内把 nginx 拉起来（`docker exec -d ... nginx`），不能 `restart`——
+容器一换 IP，haproxy 里那条 `server` 行就指向旧 IP 了。
 
 **公式：摘除窗口 = (fall − 1) × (inter + 单次检查耗时)。**
 
-14.0 = 2 × 7.0，20.1 = 2 × 10.1，多轮都精确命中（窗口复现性：13.9 / 14.0 / 14.0，20.0 / 20.1 / 20.2）。两个推论：
+14.0 = 2 × 7.0，20.1 = 2 × 10.1，多轮都精确命中；rst 那一档 2 × (5 + 0) = 10s（窗口复现性：13.9 / 14.0 / 14.0，20.0 / 20.1 / 20.2）。两个推论：
 
 - 不是 `fall × inter`。设计阶段那句"5s × 3 = 15s"多算了一次 fall、少算了一次检查耗时，两个错误方向相反，偶尔刚好抵消。
 - 窗口里真正的大头是**一次检查要花多久才算失败**，而它是故障形态的属性，不是配置项。
 
-### 上一版的一个错误：`stop` 不等于 RST
+### 上一版的一个错误：`stop` 不等于 RST（已用 `rst` 补上）
 
 上一版文档写的是"`stop` 容器，端口关掉，检查立刻 Connection refused"。实测周期 7.0s 而不是 5s，才把这件事暴露出来：**容器一停，它的 veth 从桥上摘除，IP 直接不可达**，SYN 发出去没人应答，每次检查要等满 `timeout connect 2s`。所以这不是 RST，是 L3 层的黑洞。
 
-真正的 RST 需要"容器活着、端口关闭"——得让 nginx 退出而容器不退（PID 1 有守护）。本轮没做，因为它要改 compose 的启动方式，风险大于收益。留作待办：第三个数据点应该在 5.0s 周期附近，能把这条曲线补齐成 5 / 7 / 10 三点。
+真正的 RST 需要"容器活着、端口关闭"——得让 nginx 退出而容器不退（PID 1 有守护）。
+这个已经补上了：`--mode rst` 走 `docker exec ... nginx -s stop`，compose 的 PID 1 改成 sh 守护。
+第三个数据点应该在 5.0s 周期 / 10s 窗口附近，把这条曲线补齐成 5 / 7 / 10 三点。
 
 `docker pause` 是 L7 黑洞的忠实复刻：进程冻住后内核仍替它完成三次握手（监听 socket 还在），于是检查连得上、发得出 `GET /`、然后永远等不到回应。这比 `iptables -j DROP` 省事，也不依赖容器里有 iptables。
 
@@ -52,6 +66,7 @@ docker compose -f sim/local_ha/docker-compose.yml down -v
 | 窗口 | 可承受次数/月 |
 |---|---|
 | 15s（设计值） | 172 |
+| 10.0s（RST 预期） | 259 |
 | 14.0s（L3 实测） | 185 |
 | 20.1s（L7 实测） | 128 |
 | 30.3s（L7 最坏 = fall × 周期） | 86 |

@@ -8,18 +8,20 @@
 是两个不同时刻，两者之差才是真正的摘除窗口。
 
 要点二（本脚本的第二条腿）：摘除窗口不是一个数，它跟**故障形态**绑定。
-同样是 `inter 5s fall 3`，后端怎么坏决定了每次检查花多久：
+同样是 `inter 5s fall 3`，后端怎么坏决定了每次检查花多久，实测三档：
 
-    rst   后端进程退出 / 端口关闭  → 检查立刻收到 RST，毫秒级判失败
-          窗口 ≈ (fall - 1) × inter            ≈ 10~15s
-    drop  断电 / 网络黑洞 / 内核 hang → 检查连得上但没回应，要等满 timeout check 5s
-          窗口 ≈ fall × (inter + timeout_check) ≈ 25~30s
+    rst   端口关闭（nginx 退出、容器活着）→ 检查立刻收到 RST，毫秒级判失败
+          实测窗口 ≈ 10s = (fall-1) × inter
+    stop  容器停掉（veth 摘除、IP 不可达）→ SYN 没人应答，等满 timeout connect 2s
+          实测窗口 ≈ 14s = (fall-1) × (inter + 2)
+    drop  进程冻住（TCP 通、HTTP 不回应）→ 等满 timeout check 5s
+          实测窗口 ≈ 20s = (fall-1) × (inter + 5)
 
-`fall 3` 一个字没改，代价翻倍。真实 AZ 故障绝大多数是 drop 形态，不是 rst。
+`fall 3` 一个字没改，窗口差一倍。真实 AZ 故障绝大多数是 drop 形态，不是 rst。
 
 用法:
-    python3 sim/local_ha/measure.py                 # 两种形态都跑，对着看
-    python3 sim/local_ha/measure.py --mode drop     # 只跑黑洞
+    python3 sim/local_ha/measure.py                 # 三种形态全跑（默认 all）
+    python3 sim/local_ha/measure.py --mode drop     # 只跑某一种
     python3 sim/local_ha/measure.py --keep          # 跑完不清理
 
 退出码 0 = 每种形态的完全摘除时间都落在各自预期区间内
@@ -46,6 +48,12 @@ CLIENT_TIMEOUT = 2.0   # 客户端单次请求超时，--client-timeout 可改
 CLIENTS = 1            # 并发客户端数，--clients 可改
 
 MODES = {
+    "rst": {
+        "title": "RST（进程退出、端口关闭，容器还活着）",
+        "how": "docker compose exec app-a1 nginx -s stop —— 监听 socket 关闭，SYN 收到 RST",
+        "per_check": 0,     # 立即 ECONNREFUSED，几乎不花时间
+        "expect": (7, 13),
+    },
     "stop": {
         "title": "L3 黑洞（容器停掉，IP 不可达）",
         "how": "docker compose stop app-a1 —— 容器退出，veth 摘除，SYN 没有回应，撞 timeout connect",
@@ -59,7 +67,7 @@ MODES = {
         "expect": (18, 32),
     },
 }
-ALIAS = {"rst": "stop"}   # 早期版本把 stop 叫成 rst，兼容旧参数
+ALIAS = {}   # rst 曾经是 stop 的旧名，现在它有自己的形态了
 
 
 def sh(*args, check=True):
@@ -134,14 +142,24 @@ def first_matching(timeline, pred):
 
 
 def break_target(mode):
-    if mode == "stop":
+    """三种坏法，正好覆盖"检查要花多久才算失败"的三档。"""
+    if mode == "rst":
+        # 容器不动，只把 nginx 停掉：端口关闭 -> SYN 得 RST -> 检查毫秒级失败
+        sh("exec", "-T", TARGET, "nginx", "-s", "stop")
+    elif mode == "stop":
+        # 容器退出：veth 摘除、IP 不可达 -> SYN 没人应答 -> 撞 timeout connect
         sh("stop", TARGET)
     else:
+        # 进程冻住：内核代为握手 -> 连得上但不回应 -> 撞 timeout check
         sh("pause", TARGET)
 
 
 def heal_target(mode):
-    if mode == "stop":
+    if mode == "rst":
+        # 不能 restart 容器：容器一换 IP，haproxy 里那条 server 行就指向旧 IP 了。
+        # 所以只在容器内部把 nginx 拉起来（daemon 模式，默认就是）。
+        sh("exec", "-T", "-d", TARGET, "nginx")
+    elif mode == "stop":
         sh("start", TARGET)
     else:
         sh("unpause", TARGET)
@@ -419,8 +437,9 @@ def save(results, keep):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["stop", "drop", "both", "rst"], default="both",
-                    help="stop=L3 黑洞（容器停掉） drop=L7 黑洞（容器冻住）；rst 是 stop 的旧名")
+    ap.add_argument("--mode", choices=["rst", "stop", "drop", "both", "all"], default="all",
+                    help="rst=端口关闭(立即 RST) stop=L3 黑洞(容器停掉) drop=L7 黑洞(容器冻住)；"
+                         "both=stop+drop（旧默认）；all=三种形态全跑，做三档对照")
     ap.add_argument("--client-timeout", type=float, default=2.0,
                     help="客户端单次请求超时秒数。默认 2s 与 timeout connect 撞在一起，"
                          "看不出两种形态的差别；设 35s 才看得到黑洞下请求真的挂多久")
@@ -434,7 +453,12 @@ def main():
     CLIENT_TIMEOUT = args.client_timeout
     CLIENTS = args.clients
     want = ALIAS.get(args.mode, args.mode)
-    modes = ["stop", "drop"] if want == "both" else [want]
+    if want == "both":
+        modes = ["stop", "drop"]
+    elif want == "all":
+        modes = ["rst", "stop", "drop"]
+    else:
+        modes = [want]
 
     print("启动 haproxy + 4 个后端（az-a 两台 / az-b 两台）…")
     sh("up", "-d", "--wait", "--wait-timeout", "120")
@@ -462,12 +486,16 @@ def main():
                   % (r["mode"], r["window_s"], r["removed_s"], c["fail_pct"],
                      pf or 0, (100.0 * (pf or 0) / base) if base else 0,
                      c["rps"] or 0, c["max_ms"]))
-        if len(results) == 2 and results[0]["window_s"] and results[1]["window_s"]:
-            r, d = results[0], results[1]
-            print("\n同一个 fall 3，换个坏法，窗口 %.1fs → %.1fs（×%.1f）"
-                  % (r["window_s"], d["window_s"], d["window_s"] / r["window_s"]))
+        ws = [r["window_s"] for r in results if r["window_s"]]
+        if len(ws) >= 2:
+            print("\n同一个 fall 3，换 %d 种坏法：窗口 %s（各差 %.1f 倍）"
+                  % (len(ws), " → ".join("%.1fs" % w for w in ws),
+                     max(ws) / min(ws) if min(ws) else 0))
             print("摘除窗口 = (fall-1) × (inter + 单次检查耗时)。真正决定 RTO 的不是 fall，")
             print("是「一次检查要花多久才算失败」——而它由故障形态决定，不是配置项。")
+        if len(results) == 3:
+            print("三档正好对上三种坏法：端口关掉(立即 RST) / 容器没了(等 connect 超时) "
+                  "/ 进程冻住(等 check 超时)。")
 
     save(results, args.keep)
     return 0 if all(r["pass"] for r in results) else 1

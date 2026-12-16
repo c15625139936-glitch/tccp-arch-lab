@@ -1,3 +1,12 @@
+# 四种后端共用同一套启动方式：PID 1 是一个 sh，nginx 在前台跑；
+# nginx 一退出，sh 继续 sleep，于是**容器活着、端口关闭** —— 这才是 rst 形态
+# （SYN 收到 RST，检查毫秒级判失败）。
+# 对比 `docker compose stop`：整个容器没了，veth 摘除、IP 不可达，SYN 石沉大海，
+# 检查要等满 timeout connect —— 那是 L3 黑洞，不是 RST。两者差一个数量级。
+x-app: &app
+  image: nginx:alpine
+  command: ["sh", "-c", "nginx -g 'daemon off;' & wait $!; exec sleep infinity"]
+
 services:
   lb:
     image: haproxy:2.9-alpine
@@ -17,25 +26,25 @@ services:
       - app-b2
 
   app-a1:
-    image: nginx:alpine
+    <<: *app
     container_name: lha-app-a1
     networks:
       - az-a
 
   app-a2:
-    image: nginx:alpine
+    <<: *app
     container_name: lha-app-a2
     networks:
       - az-a
 
   app-b1:
-    image: nginx:alpine
+    <<: *app
     container_name: lha-app-b1
     networks:
       - az-b
 
   app-b2:
-    image: nginx:alpine
+    <<: *app
     container_name: lha-app-b2
     networks:
       - az-b
