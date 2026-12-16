@@ -25,8 +25,8 @@ services:
       - wal_keep_size=256MB
     ports:
       - "15432:5432"
-    volumes:
-      - ./pg-init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+    # 刻意不挂 /docker-entrypoint-initdb.d：那条路径出错时容器直接退出、SQL 报错无处可见。
+    # 建账号/建表/放通 replication 全部由 measure.py 用 psql 直连完成，一步一行输出。
     networks:
       - az-a
 

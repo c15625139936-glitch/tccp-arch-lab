@@ -106,22 +106,21 @@ bash sim/local_data/down.sh
 
 约束：**不要**在 `measure.py` 跑的时候另开一个终端执行 `docker compose down`，会把采样打断。中途 Ctrl-C 后手动 `down.sh`。
 
-`measure.py` 会打 `[1/4] … [4/4]` 的进度，卡在哪一步就说明问题在哪一层——这是刻意设计的：第一版用 `depends_on: service_completed_successfully` 让 compose 自己等基线容器，结果 `up -d` 整体阻塞、零输出，卡了三分钟后只能看到一个 `TimeoutExpired`，既不知道卡在谁身上也不知道为什么。现在顺序由脚本显式控制，每一步都有进度。
+`measure.py` 会打 `[1/5] … [5/5]` 的进度，卡在哪一步就说明问题在哪一层——这是刻意设计的：第一版用 `depends_on: service_completed_successfully` 让 compose 自己等基线容器，结果 `up -d` 整体阻塞、零输出，卡了三分钟后只能看到一个 `TimeoutExpired`，既不知道卡在谁身上也不知道为什么。现在顺序由脚本显式控制，每一步都有进度。
 
 ## 卡住了怎么查
 
 | 卡在 | 原因 | 怎么办 |
 |---|---|---|
-| `[1/4] 拉镜像` | Docker Hub 被限速 | 另开终端 `docker pull postgres:16-alpine` 看速率；国内配镜像加速器 |
-| `[3/4] 基线` | `pg_basebackup` 失败，日志会直接打出来 | 见下 |
-| `[4/4] 从库` | 从库起不来 | `docker compose -f sim/local_data/docker-compose.yml logs pg-standby` |
+| `[1/5] 拉镜像` | Docker Hub 被限速 | 另开终端 `docker pull postgres:16-alpine` 看速率；国内配镜像加速器 |
+| `[2/5] 主库` | 容器根本没起来 | 脚本会**立刻**判定容器已退出并打印它的日志，不再傻等 150 秒 |
+| `[3/5] 建表` | SQL 报错 | 直接是 psql 的原文，一看就知道哪句不对 |
+| `[4/5] 基线` | `pg_basebackup` 失败 | 会打印 `pg-standby-init` 最后 25 行日志，常见为 `no pg_hba.conf entry for replication` |
+| `[5/5] 从库` | 从库起不来 | 会打印 `pg-standby` 日志 |
 
-`[3/4]` 最常见的两类报错，都是主库初始化脚本没跑：
+失败时脚本**不再自动清理**：容器和日志都留着，你在另一个终端 `docker compose -f sim/local_data/docker-compose.yml logs <服务名>` 可以继续挖。排查完 `bash sim/local_data/down.sh`（必须带 `-v`，从库用了具名卷）。
 
-- `no pg_hba.conf entry for replication connection` —— 复制用的 `pg_hba` 行没加上
-- `password authentication failed for user "repl"` —— `repl` 角色不存在
-
-两者都说明 `pg-init.sh` 没在空数据目录上执行过。先 `bash sim/local_data/down.sh` 把具名卷清掉（必须带 `-v`），再重跑。
+这一版把建账号/建表/放通 `replication` 从 `/docker-entrypoint-initdb.d` 挪到了主进程里用 `psql` 直连完成，原因是那条 initdb 路径会让容器直接退出、**SQL 报错一个字都看不到**，只剩一句 `container is not running`。
 
 ## 五个测量陷阱
 

@@ -189,6 +189,80 @@ def container_state(name):
     return st, int(code)
 
 
+PG_SERVICES = ("pg-primary", "pg-standby-init", "pg-standby", "load-pg",
+               "redis-primary", "redis-replica", "load-redis")
+
+
+def dump_logs(tail=40):
+    """把关键容器的状态和日志全打出来。出事时唯一有用的东西就是这个，
+    所以绝不能像第一版那样在 finally 里先 down -v 把容器删掉。"""
+    print("\n---- docker compose ps -a ----")
+    print((dc("ps", "-a", check=False, timeout=60).stdout or "").strip())
+    for svc in PG_SERVICES:
+        out = (dc("logs", "--tail", str(tail), svc, check=False, timeout=60).stdout or "").strip()
+        if out:
+            print("\n---- %s 日志（最后 %d 行）----" % (svc, tail))
+            print("\n".join(out.splitlines()[-tail:]))
+
+
+def wait_primary(timeout=120):
+    """等主库能连，但先看它活着没有——容器都退了就别傻等 150 秒。"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        st, code = container_state(C_PRIMARY)
+        if st in ("exited", "dead", "removing"):
+            dump_logs()
+            raise RuntimeError("主库容器已退出（exit=%s），日志见上" % code)
+        try:
+            if psql(C_PRIMARY, "SELECT 1") == "1":
+                return
+        except SqlError:
+            pass
+        time.sleep(1)
+    raise RuntimeError("主库 %ss 内没能接受连接（容器状态 %s）" % (timeout, container_state(C_PRIMARY)[0]))
+
+
+def setup_primary():
+    """把建账号、建表、放通 replication 全放在这里，走 psql 直连。
+
+    为什么不用 /docker-entrypoint-initdb.d：
+    那条路径由官方 entrypoint 在临时服务器阶段执行，出错时容器直接退出，
+    而容器一退出，你**看不到任何 SQL 错误**——只有一个"container is not running"。
+    放在主进程里跑，每一步都能打印，报错就是 psql 的原文。
+    """
+    steps = [
+        ("复制账号 repl",
+         "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'repl') "
+         "THEN CREATE ROLE repl WITH REPLICATION LOGIN PASSWORD 'replpass'; END IF; END $$"),
+        ("账本表 ledger",
+         "CREATE TABLE IF NOT EXISTS ledger ("
+         " id bigserial PRIMARY KEY,"
+         " shop_id integer NOT NULL,"
+         " order_id text NOT NULL,"
+         " amount numeric(12,2) NOT NULL,"
+         " ts timestamptz NOT NULL DEFAULT clock_timestamp())"),
+        ("索引 ledger_shop_idx",
+         "CREATE INDEX IF NOT EXISTS ledger_shop_idx ON ledger (shop_id)"),
+        ("探针表 probe",
+         "CREATE TABLE IF NOT EXISTS probe ("
+         " id bigserial PRIMARY KEY,"
+         " ts timestamptz NOT NULL DEFAULT clock_timestamp())"),
+    ]
+    for name, sql in steps:
+        psql(C_PRIMARY, sql)
+        print("        ✓ %s" % name)
+
+    # `host all all all` 不覆盖 replication 这个伪库名，必须单列一行，否则 pg_basebackup 被拒
+    cmd = ('grep -q "host replication repl all" "$PGDATA/pg_hba.conf" || '
+           'echo "host replication repl all scram-sha-256" >> "$PGDATA/pg_hba.conf"')
+    p = subprocess.run(["docker", "exec", C_PRIMARY, "sh", "-c", cmd],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError("写 pg_hba.conf 失败：%s" % (p.stderr or p.stdout).strip())
+    psql(C_PRIMARY, "SELECT pg_reload_conf()")
+    print("        ✓ pg_hba 放通 replication")
+
+
 def run_one_shot(name, timeout, what):
     """起一个一次性容器并在主进程里等它退出，边等边报进度。
 
@@ -234,15 +308,18 @@ def streaming_state():
 def bootstrap_pg(sync):
     dc("down", "-v", check=False, timeout=180)
 
-    print("  [1/4] 拉镜像（首次可能几分钟）…")
+    print("  [1/5] 拉镜像（首次可能几分钟）…")
     dc_stream("pull", "pg-primary")
 
-    print("  [2/4] 启动主库…")
+    print("  [2/5] 启动主库…")
     dc("up", "-d", "pg-primary", timeout=180)
-    wait_until(lambda: psql(C_PRIMARY, "SELECT 1") == "1", 150, "主库可连接", 1.0)
+    wait_primary()
     print("        主库就绪")
 
-    print("  [3/4] pg_basebackup 拉基线到从库…")
+    print("  [3/5] 建复制账号 / 账本表 / 放通 replication…")
+    setup_primary()
+
+    print("  [4/5] pg_basebackup 拉基线到从库…")
     code, took = run_one_shot("pg-standby-init", 240, C_INIT)
     if code != 0:
         log = dc("logs", "pg-standby-init", check=False).stdout
@@ -252,7 +329,7 @@ def bootstrap_pg(sync):
         raise RuntimeError("从库基线失败，exit=%s" % code)
     print("        基线完成，耗时 %.1fs" % took)
 
-    print("  [4/4] 启动从库并等它进入 streaming…")
+    print("  [5/5] 启动从库并等它进入 streaming…")
     dc("up", "-d", "pg-standby", timeout=180)
     wait_until(streaming_state, 150, "从库进入 streaming", 1.0)
     print("        复制状态: streaming")
@@ -551,14 +628,24 @@ def main():
         "note": "docker kill = SIGKILL 模拟断电；docker stop 是 fast shutdown，会测出零丢失的假结论",
     }
 
+    failed = False
     try:
         if args.only != "redis":
             result["pg_async"] = act_pg("A. PostgreSQL 异步流复制", sync=False)
             result["pg_sync"] = act_pg("B. PostgreSQL 同步提交（零丢失对照）", sync=True)
         if args.only != "pg":
             result["redis"] = act_redis()
+    except Exception:
+        failed = True
+        try:
+            dump_logs()
+        except Exception:
+            pass
+        raise
     finally:
-        if not args.keep:
+        if failed:
+            print("\n容器和日志都保留着，没自动清理。排查完执行：bash sim/local_data/down.sh")
+        elif not args.keep:
             dc("down", "-v", check=False, timeout=180)
 
     # ── 总结 ──
