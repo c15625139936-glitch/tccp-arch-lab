@@ -201,7 +201,8 @@ def main(path):
       f"{hc['interval_s']*hc['unhealthy_threshold']}s；会话保持 = "
       f"{'开' if clb['session_persist'] else '关'}；优雅摘除 {clb['draining_s']}s。")
     a("")
-    a("**校验**：`tccli vpc DescribeSecurityGroups --region " + R + "` 里内网规则那一列必须是 `sg-` 开头，没有裸 CIDR；")
+    a("**校验**：`tccli vpc DescribeSecurityGroupPolicies --SecurityGroupId <sg>` —— 注意不能用 ")
+    a("`DescribeSecurityGroups`，那个接口只返回元数据，`SecurityGroupPolicySet` 恒为空。")
     a("`tccli clb DescribeTargetHealth` 里后端分布在两个可用区，且摘除窗口 ≤30s（HA-08）。")
     a("")
     a("**考点**：无状态服务必须关会话保持，否则「跨 AZ 高可用」只是纸面配置——"

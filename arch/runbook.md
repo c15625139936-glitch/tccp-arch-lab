@@ -165,7 +165,8 @@ tccli clb CreateLoadBalancer --cli-unfold-argument --LoadBalancerName clb-api \
 
 监听器与健康检查：HTTPS:443，健康检查 5s × 未健康阈值 3 = 摘除窗口 15s；会话保持 = 关；优雅摘除 30s。
 
-**校验**：`tccli vpc DescribeSecurityGroups --region ap-guangzhou` 里内网规则那一列必须是 `sg-` 开头，没有裸 CIDR；
+**校验**：`tccli vpc DescribeSecurityGroupPolicies --SecurityGroupId <sg>` —— 注意不能用 
+`DescribeSecurityGroups`，那个接口只返回元数据，`SecurityGroupPolicySet` 恒为空。
 `tccli clb DescribeTargetHealth` 里后端分布在两个可用区，且摘除窗口 ≤30s（HA-08）。
 
 **考点**：无状态服务必须关会话保持，否则「跨 AZ 高可用」只是纸面配置——一半用户会持续打到同一台 Pod 上。安全组引用安全组，是伸缩不失配的前提。
