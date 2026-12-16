@@ -42,21 +42,23 @@ STATS = "http://127.0.0.1:8404/stats;csv"
 VIP = "http://127.0.0.1:8443/"
 TARGET = "app-a1"
 INTER, FALL, RISE, TIMEOUT_CHECK = 5, 3, 2, 5
+CLIENT_TIMEOUT = 2.0   # 客户端单次请求超时，--client-timeout 可改
 
 MODES = {
-    "rst": {
-        "title": "RST（后端进程退出，端口关闭）",
-        "how": "docker compose stop app-a1 —— 端口关掉，检查立刻 Connection refused",
-        "expect": (8, 22),
-        "expect_text": "≈ (fall-1) × inter = 10~15s",
+    "stop": {
+        "title": "L3 黑洞（容器停掉，IP 不可达）",
+        "how": "docker compose stop app-a1 —— 容器退出，veth 摘除，SYN 没有回应，撞 timeout connect",
+        "per_check": 2,     # timeout connect 2s
+        "expect": (12, 22),
     },
     "drop": {
-        "title": "黑洞（进程冻住，TCP 连得上但永不回应）",
-        "how": "docker compose pause app-a1 —— 握手由内核完成，GET 没有回应，等满 timeout check",
-        "expect": (20, 42),
-        "expect_text": "≈ fall × (inter + timeout check) = 3 × 10 = 30s",
+        "title": "L7 黑洞（进程冻住，TCP 连得上但永不回应）",
+        "how": "docker compose pause app-a1 —— 握手由内核完成，GET 没有回应，撞 timeout check",
+        "per_check": 5,     # timeout check 5s
+        "expect": (18, 32),
     },
 }
+ALIAS = {"rst": "stop"}   # 早期版本把 stop 叫成 rst，兼容旧参数
 
 
 def sh(*args, check=True):
@@ -131,22 +133,23 @@ def first_matching(timeline, pred):
 
 
 def break_target(mode):
-    if mode == "rst":
+    if mode == "stop":
         sh("stop", TARGET)
     else:
         sh("pause", TARGET)
 
 
 def heal_target(mode):
-    if mode == "rst":
+    if mode == "stop":
         sh("start", TARGET)
     else:
         sh("unpause", TARGET)
 
 
 class Load(threading.Thread):
-    def __init__(self):
+    def __init__(self, timeout_s=2.0):
         super().__init__(daemon=True)
+        self.timeout_s = timeout_s
         self.stop_flag = False
         self.total = 0
         self.fail = 0
@@ -157,7 +160,7 @@ class Load(threading.Thread):
         while not self.stop_flag:
             t0 = time.time()
             try:
-                with urllib.request.urlopen(VIP, timeout=2) as r:
+                with urllib.request.urlopen(VIP, timeout=self.timeout_s) as r:
                     r.read()
                     ok = 200 <= r.status < 300
             except Exception:
@@ -174,7 +177,7 @@ class Load(threading.Thread):
         lat = sorted(self.lat) or [0.0]
         p50 = lat[len(lat) // 2]
         # 客户端超时设成 2s，所以这里数的是"撞到超时墙"的请求，不是真实挂多久
-        slow = sum(1 for x in self.lat if x >= 1900)
+        slow = sum(1 for x in self.lat if x >= self.timeout_s * 1000 * 0.95)
         return {
             "requests": self.total,
             "failures": self.fail,
@@ -182,6 +185,7 @@ class Load(threading.Thread):
             "max_ms": round(self.max_ms, 0),
             "p50_ms": round(p50, 0),
             "client_timeout_hits": slow,
+            "client_timeout_s": self.timeout_s,
         }
 
 
@@ -198,7 +202,7 @@ def run_case(mode):
     wait_all_healthy()
     print("全部后端 UP，开始施压…")
 
-    load = Load()
+    load = Load(timeout_s=CLIENT_TIMEOUT)
     load.start()
     time.sleep(2)
 
@@ -231,8 +235,12 @@ def run_case(mode):
     dump(tl_up)
     print("")
     print("-" * 58)
+    period = INTER + spec["per_check"]
     print("开始异常    : %s（第一次检查失败，状态变成 UP %d/%d）" % (first_fail, FALL - 1, FALL))
-    print("完全摘除    : %s（%d 次连续失败，本形态期望 %s）" % (t_down, FALL, spec["expect_text"]))
+    print("单次检查耗时: %ds（%s）→ 实际检查周期 %.0fs（= inter 5s + 该耗时）"
+          % (spec["per_check"], "timeout connect" if mode == "stop" else "timeout check", period))
+    print("完全摘除    : %s（%d 次连续失败，期望 (fall-1)×周期 = %.0fs，加相位抖动上限 %.0fs）"
+          % (t_down, FALL, (FALL - 1) * period, FALL * period))
     print("摘除窗口    : %s（两者之差 = 用户暴露在故障下的时长）" % window)
     print("首次转好    : %s（状态变成 DOWN 1/%d）" % (first_ok, RISE))
     print("完全恢复    : %s（%d 次连续成功，期望 %ds）" % (t_up, RISE, INTER * RISE))
@@ -245,12 +253,14 @@ def run_case(mode):
 
     lo, hi = spec["expect"]
     ok = t_down is not None and lo <= t_down <= hi
-    print("判定        : %s（期望 %d~%ds）" % ("PASS" if ok else "FAIL", lo, hi))
+    print("判定        : %s（完全摘除期望 %d~%ds）" % ("PASS" if ok else "FAIL", lo, hi))
 
     return {
         "mode": mode,
         "title": spec["title"],
         "how": spec["how"],
+        "per_check_s": spec["per_check"],
+        "check_period_s": INTER + spec["per_check"],
         "start_abnormal_s": first_fail,
         "removed_s": t_down,
         "window_s": round(window, 1) if window is not None else None,
@@ -281,9 +291,9 @@ def save(results, keep):
     for r in results:
         modes[r["mode"]] = r
     merged["modes"] = modes
-    if "rst" in modes:
-        # 兼容旧字段：早期只跑过 rst，外部脚本可能还在读顶层
-        r = modes["rst"]
+    if "stop" in modes:
+        # 兼容旧字段：早期只跑过这一种，外部脚本可能还在读顶层
+        r = modes["stop"]
         merged["window_s"] = r["window_s"]
         merged["start_abnormal_s"] = r["start_abnormal_s"]
         merged["removed_s"] = r["removed_s"]
@@ -295,11 +305,18 @@ def save(results, keep):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["rst", "drop", "both"], default="both")
+    ap.add_argument("--mode", choices=["stop", "drop", "both", "rst"], default="both",
+                    help="stop=L3 黑洞（容器停掉） drop=L7 黑洞（容器冻住）；rst 是 stop 的旧名")
+    ap.add_argument("--client-timeout", type=float, default=2.0,
+                    help="客户端单次请求超时秒数。默认 2s 与 timeout connect 撞在一起，"
+                         "看不出两种形态的差别；设 35s 才看得到黑洞下请求真的挂多久")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
 
-    modes = ["rst", "drop"] if args.mode == "both" else [args.mode]
+    global CLIENT_TIMEOUT
+    CLIENT_TIMEOUT = args.client_timeout
+    want = ALIAS.get(args.mode, args.mode)
+    modes = ["stop", "drop"] if want == "both" else [want]
 
     print("启动 haproxy + 4 个后端（az-a 两台 / az-b 两台）…")
     sh("up", "-d", "--wait", "--wait-timeout", "120")
@@ -322,12 +339,12 @@ def main():
             print("%-12s %9ss %9ss %9s%% %8sms"
                   % (r["mode"], r["window_s"], r["removed_s"],
                      r["client"]["fail_pct"], r["client"]["max_ms"]))
-        r, d = results[0], results[1]
-        if r["window_s"] and d["window_s"]:
+        if len(results) == 2 and results[0]["window_s"] and results[1]["window_s"]:
+            r, d = results[0], results[1]
             print("\n同一个 fall 3，换个坏法，窗口 %.1fs → %.1fs（×%.1f）"
                   % (r["window_s"], d["window_s"], d["window_s"] / r["window_s"]))
-            print("真实 AZ 故障绝大多数是 drop 形态。所以 RTO 不能写成一个数，")
-            print("要写成「在某故障形态下」——这是本地实验给出的、设计阶段拿不到的东西。")
+            print("摘除窗口 = (fall-1) × (inter + 单次检查耗时)。真正决定 RTO 的不是 fall，")
+            print("是「一次检查要花多久才算失败」——而它由故障形态决定，不是配置项。")
 
     save(results, args.keep)
     return 0 if all(r["pass"] for r in results) else 1
