@@ -96,15 +96,42 @@ tccli tke CreateNodePool --cli-unfold-argument --ClusterId <集群ID> \
 
 ## 阶段 3 · 入口：安全组 + CLB（模块 3 / 6）
 
-```bash
-tccli vpc CreateSecurityGroup --cli-unfold-argument --GroupName sg-clb \
-  --GroupDescription '公网入口' --VpcId $VPC --region ap-guangzhou
-# 只放 443；内网互访下一跳引用安全组 ID，不写裸 IP 段
-tccli vpc CreateSecurityGroupPolicies --cli-unfold-argument --SecurityGroupId <sg-clb> \
-  --SecurityGroupPolicySet '{"Ingress":[{"Protocol":"TCP","Port":"443","CidrBlock":"0.0.0.0/0","Action":"ACCEPT"}],
-                          "Egress":[{"Protocol":"TCP","Port":"8080","SecurityGroupId":"<sg-app>","Action":"ACCEPT"}]}' \
-  --region ap-guangzhou
+> **实测备注（tccli 3.1.222，2026-12 验证）**
+>
+> 1. 安全组的 CRUD 在 `vpc` 命名空间，但 CAM 权限校验走 `cvm:` 前缀。
+>    报错里写 `(cvm:DescribeSecurityGroups)`，命令却必须是 `tccli vpc DescribeSecurityGroups`。
+> 2. `tccli vpc CreateSecurityGroup` 只有 GroupName / GroupDescription / ProjectId / Tags 四个参数，
+>    **不接受 --VpcId**，所以它建不出指定 VPC 的安全组。
+>    要指定 VPC，走控制台，或核 `tccli vpc CreateSecurityGroupWithPolicies help --detail`。
+> 3. 结论：建组走控制台（2 分钟、3 个），规则用 CLI 批量写——规则才是容易写错的部分。
 
+**3.1 控制台建三个空安全组**（所属网络必须选 `vpc-truthkit`）
+
+```text
+https://console.cloud.tencent.com/vpc/securitygroup → 新建
+  sg-clb  所属网络 vpc-truthkit  模板：自定义
+  sg-app  所属网络 vpc-truthkit  模板：自定义
+  sg-db   所属网络 vpc-truthkit  模板：自定义
+```
+
+```bash
+printf "sg-clb sg-aaaaaaaa\nsg-app sg-bbbbbbbb\nsg-db sg-cccccccc\n" > /tmp/sg.txt
+SG_CLB=$(awk '$1=="sg-clb"{print $2}' /tmp/sg.txt)
+SG_APP=$(awk '$1=="sg-app"{print $2}' /tmp/sg.txt)
+SG_DB=$(awk '$1=="sg-db"{print $2}' /tmp/sg.txt)
+```
+
+**3.2 用 CLI 写规则**（内网规则引用安全组 ID，不写裸 IP 段）
+
+```bash
+tccli vpc CreateSecurityGroupPolicies --SecurityGroupId "$SG_CLB" --region ap-guangzhou \
+  --SecurityGroupPolicySet '{"Ingress":[{"Protocol":"TCP","Port":"443","CidrBlock":"0.0.0.0/0","Action":"ACCEPT"}],
+                            "Egress":[{"Protocol":"TCP","Port":"8080","SecurityGroupId":"'$SG_APP'","Action":"ACCEPT"}]}'
+```
+
+**3.3 CLB（跨可用区、无状态、健康检查参数见下）**
+
+```bash
 tccli clb CreateLoadBalancer --cli-unfold-argument --LoadBalancerName clb-api \
   --LoadBalancerType OPEN --AddressIPVersion IPV4 --VpcId $VPC \
   --MasterZone ap-guangzhou-3 --Zone ap-guangzhou-3 --Zone ap-guangzhou-4 --region ap-guangzhou
@@ -112,9 +139,10 @@ tccli clb CreateLoadBalancer --cli-unfold-argument --LoadBalancerName clb-api \
 
 监听器与健康检查：HTTPS:443，健康检查 5s × 未健康阈值 3 = 摘除窗口 15s；会话保持 = 关；优雅摘除 30s。
 
-**校验**：`tccli clb DescribeTargetHealth` 里后端分布在两个可用区，且摘除窗口 ≤30s（HA-08）。
+**校验**：`tccli vpc DescribeSecurityGroups --region ap-guangzhou` 三条规则里内网那一列必须是 `sg-` 开头；
+`tccli clb DescribeTargetHealth` 里后端分布在两个可用区，且摘除窗口 ≤30s（HA-08）。
 
-**考点**：无状态服务必须关会话保持，否则「跨 AZ 高可用」只是纸面配置——一半用户会持续打到同一台 Pod 上。
+**考点**：无状态服务必须关会话保持，否则「跨 AZ 高可用」只是纸面配置——一半用户会持续打到同一台 Pod 上。安全组引用安全组，是伸缩不失配的前提。
 
 ## 阶段 4 · 消息与数据（模块 5 / 9）
 

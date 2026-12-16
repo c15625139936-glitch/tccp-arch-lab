@@ -115,6 +115,24 @@ CKafka 给你 at-least-once + 仅分区内有序，剩下的事（去重、保�
 - **第 3 周**：TDSQL 主备 + COS 生命周期 + TCOP 告警。做一次阶段 7 的故障演练，把实测值和 `failover_sim.json` 的预测对齐。
 - **第 4 周**：成本收口。把控制台实价代入 `cost/bep.py`，出一页"这套架构每月到底多少钱、钱花在哪"。然后去考试。
 
+
+## 实测踩到的坑（2026-12，tccli 3.1.222）
+
+这三条都是真机撞出来的，不是纸面推演，写在这里省下一次重撞：
+
+**1. 安全组的命名空间是分裂的。**
+命令在 `vpc` 命名空间（`tccli vpc DescribeSecurityGroups`），权限校验却走 `cvm:` 前缀
+（错误信息写 `(cvm:DescribeSecurityGroups)`）。所以在 CAM 里给 `cvm:DescribeSecurityGroup*`，
+在终端里敲 `tccli vpc ...`，两边都得对。
+
+**2. `tccli vpc CreateSecurityGroup` 不接受 `--VpcId`。**
+实测参数只有 `GroupName` / `GroupDescription` / `ProjectId` / `Tags`，建不出指定 VPC 的安全组。
+建组走控制台（2 分钟 3 个），规则用 `CreateSecurityGroupPolicies` 批量写——规则才是容易写错的部分。
+
+**3. CAM 策略分析器只说"无效的 action"，不说是哪一条。**
+手抄十个 API 名必有一两条对不上。解法是改用前缀通配（`cvm:CreateSecurityGroup*`），
+官方支持这种写法，且作用域仍锁在安全组家族里。
+
 ## 边界（说清楚，免得误判）
 
 - 本项目**不代你开通任何云资源**，也不包含任何密钥。所有 `tccli` 命令都是骨架，执行前用 `tccli <服务> <Action> --help` 核对必填项——版本不同会变。
