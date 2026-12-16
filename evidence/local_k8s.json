@@ -1,0 +1,72 @@
+{
+  "scenario": "local_k8s_kind",
+  "kind": "kind v0.33.0 / k8s v1.37.0，1 control-plane + 2 worker（az-a / az-b）",
+  "run_at": "2026-12-16",
+  "hpa": {
+    "min": 2,
+    "max": 6,
+    "target_cpu_pct": 50,
+    "behavior": {
+      "scale_up": "Percent 100 / 15s",
+      "scale_down_stab": 60
+    }
+  },
+  "ramp_curve": [
+    {
+      "t_s": 0,
+      "cpu_pct": 0,
+      "replicas": 2,
+      "note": "metrics 未就绪，HPA 冷启动盲区"
+    },
+    {
+      "t_s": 20,
+      "cpu_pct": 0,
+      "replicas": 2,
+      "note": "同上"
+    },
+    {
+      "t_s": 31,
+      "cpu_pct": 70,
+      "replicas": 2,
+      "note": "首个有效样本，desired=ceil(2*70/50)=3"
+    },
+    {
+      "t_s": 52,
+      "cpu_pct": 118,
+      "replicas": 3,
+      "note": "desired=ceil(3*118/50)=8，撞 max=6，策略限速先到 5"
+    },
+    {
+      "t_s": 62,
+      "cpu_pct": 113,
+      "replicas": 5,
+      "note": "继续补到 6"
+    },
+    {
+      "t_s": 83,
+      "cpu_pct": 66,
+      "replicas": 6,
+      "note": "稳态 66% 仍高于目标，已被 maxReplicas 顶住"
+    }
+  ],
+  "az_distribution": {
+    "baseline": {
+      "az-a": 1,
+      "az-b": 1
+    },
+    "scaled": {
+      "az-a": 3,
+      "az-b": 3
+    },
+    "after_az_b_drain": {
+      "az-a": 6,
+      "az-b": 0
+    }
+  },
+  "findings": [
+    "扩容从 2 到 6 用时约 80s，其中前 30s 是 metrics 冷启动盲区",
+    "稳态 66% 高于 50% 目标仍不扩，说明 maxReplicas 成了瓶颈而非容量",
+    "drain az-b 时 metrics-server 也被驱逐——监控与被监控应用同池，故障时同时失去观测",
+    "6 个副本压到单节点仍可运行：requests 总量 6*200m=1.2 core"
+  ]
+}
