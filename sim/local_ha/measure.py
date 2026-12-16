@@ -241,6 +241,17 @@ def run_case(mode):
     load.start()
     time.sleep(2)
 
+    # 基线：坏掉之前先量 3 秒健康吞吐。没有这个数，"吞吐掉到多少"就是空话——
+    # 错误率会骗人（两种形态都是千分之几），能区分它们的是同一个并发度下的吞吐。
+    with load.lock:
+        n0 = load.total
+    t_b = time.time()
+    time.sleep(3)
+    with load.lock:
+        n1 = load.total
+    base_rps = (n1 - n0) / max(1e-6, time.time() - t_b)
+    print("健康基线：%d 并发，%.0f rps" % (CLIENTS, base_rps))
+
     print("触发故障 →")
     try:
         break_target(mode)
@@ -278,8 +289,9 @@ def run_case(mode):
     print("摘除窗口    : %s（两者之差 = 用户暴露在故障下的时长）" % window)
     print("首次转好    : %s（状态变成 DOWN 1/%d）" % (first_ok, RISE))
     print("完全恢复    : %s（%d 次连续成功，期望 %ds）" % (t_up, RISE, INTER * RISE))
-    print("客户端      : %d 个并发，%d 次请求（%.1f rps），失败 %d 次（%.2f%%）"
+    print("客户端      : %d 个并发，%d 次请求（%.1f rps，基线 %.0f rps 的 %.0f%%），失败 %d 次（%.2f%%）"
           % (client["clients"], client["requests"], client["rps"] or 0,
+             base_rps, 100.0 * (client["rps"] or 0) / max(base_rps, 1),
              client["failures"], client["fail_pct"]))
     print("              延迟 p50 %.0f ms / p95 %.0f ms / 最大 %.0f ms"
           % (client["p50_ms"], client["p95_ms"], client["max_ms"]))
@@ -296,6 +308,7 @@ def run_case(mode):
         "title": spec["title"],
         "how": spec["how"],
         "per_check_s": spec["per_check"],
+        "baseline_rps": round(base_rps, 1),
         "check_period_s": INTER + spec["per_check"],
         "start_abnormal_s": first_fail,
         "removed_s": t_down,
@@ -374,11 +387,12 @@ def main():
 
     if len(results) > 1:
         print("\n" + "=" * 58)
-        print("%-12s %10s %10s %10s %10s" % ("故障形态", "摘除窗口", "完全摘除", "失败率", "最大延迟"))
+        print("%-10s %9s %9s %8s %10s %10s" % ("故障形态", "摘除窗口", "完全摘除", "失败率", "吞吐(基线%)", "最大延迟"))
         for r in results:
-            print("%-12s %9ss %9ss %9s%% %8sms"
-                  % (r["mode"], r["window_s"], r["removed_s"],
-                     r["client"]["fail_pct"], r["client"]["max_ms"]))
+            c = r["client"]
+            print("%-10s %8ss %8ss %7s%% %9.1f rps %8sms"
+                  % (r["mode"], r["window_s"], r["removed_s"], c["fail_pct"],
+                     c["rps"] or 0, c["max_ms"]))
         if len(results) == 2 and results[0]["window_s"] and results[1]["window_s"]:
             r, d = results[0], results[1]
             print("\n同一个 fall 3，换个坏法，窗口 %.1fs → %.1fs（×%.1f）"
