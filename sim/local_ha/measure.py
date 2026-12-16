@@ -52,9 +52,9 @@ MODES = {
         "title": "RST（进程退出、端口关闭，容器还活着）",
         "how": "docker compose exec app-a1 nginx -s stop —— 监听 socket 关闭，SYN 收到 RST",
         "per_check": 0,     # 立即 ECONNREFUSED，几乎不花时间
-        # 窗口 = (3-1) × (5+0) = 10s，而且比另两档更"准"：
-        # 检查立即失败，相位抖动只影响"从破坏到第一次发现"，不影响窗口本身
-        "expect": (8, 12),
+        # 窗口 = (3-1) × (5+0) = 10s，相位抖动只影响"从破坏到第一次发现"（0~5s），
+        # 所以「完全摘除」落在 10~15s，比另两档更紧
+        "expect": (9, 16),
     },
     "stop": {
         "title": "L3 黑洞（容器停掉，IP 不可达）",
@@ -187,6 +187,7 @@ class Load:
         self.threads = []
         self.hangs = []      # (相对起始时刻, 耗时ms)：挂住是从第几秒开始的
         self.times = []      # 每个请求的发出时刻（相对起始）
+        self.sec = {}        # 逐秒完成数：i 秒这一秒做完了几个请求
         self.t_fault = None  # 故障触发时刻（相对起始）
         self.t_start = None
         self.t_stop = None
@@ -204,7 +205,10 @@ class Load:
             with self.lock:
                 self.total += 1
                 self.lat.append(ms)
-                self.times.append(t0 - (self.t_start or t0))
+                t_rel = t0 - (self.t_start or t0)
+                self.times.append(t_rel)
+                si = int(t_rel)
+                self.sec[si] = self.sec.get(si, 0) + 1
                 if not ok:
                     self.fail += 1
                 if ms >= 25000:
@@ -216,6 +220,25 @@ class Load:
             t = threading.Thread(target=self._worker, daemon=True)
             t.start()
             self.threads.append(t)
+
+    def rps_window(self, seconds=3):
+        """最近 N 个完整秒的**中位数** rps。
+
+        为什么不用均值：压测端刚起来那几秒波动极大（线程池、DNS、连接建立），
+        实测见过 1805 → 558 → 653 → 1158 → 542 这种序列。用 3 秒均值当基线，
+        一旦窗口压在低点，"故障后稳态占基线"会算出 241% 这种不可能的数。
+        中位数容得下个别坏秒。
+        """
+        with self.lock:
+            if not self.sec:
+                return 0.0
+            done = int(time.time() - (self.t_start or time.time()))  # 当前未走完，剔掉
+            idx = [i for i in sorted(self.sec) if i < done][-seconds:]
+            vals = [self.sec[i] for i in idx] or [0]
+        vals.sort()
+        mid = len(vals) // 2
+        med = vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+        return float(med)
 
     def mark_fault(self):
         with self.lock:
@@ -307,18 +330,11 @@ def run_case(mode):
 
     load = Load(timeout_s=CLIENT_TIMEOUT, clients=CLIENTS)
     load.start()
-    time.sleep(2)
-
-    # 基线：坏掉之前先量 3 秒健康吞吐。没有这个数，"吞吐掉到多少"就是空话——
-    # 错误率会骗人（两种形态都是千分之几），能区分它们的是同一个并发度下的吞吐。
-    with load.lock:
-        n0 = load.total
-    t_b = time.time()
-    time.sleep(3)
-    with load.lock:
-        n1 = load.total
-    base_rps = (n1 - n0) / max(1e-6, time.time() - t_b)
-    print("健康基线：%d 并发，%.0f rps" % (CLIENTS, base_rps))
+    # 预热 6 秒。基线必须在稳态里取：刚起来那几秒线程池、DNS、建连都没热，
+    # 逐秒能抖到 550~2200，实测因此算出过"稳态是基线的 241%"这种假数。
+    time.sleep(6)
+    base_rps = load.rps_window(3)
+    print("健康基线：%d 并发，%.0f rps（预热 6s 后，取 3 秒中位数）" % (CLIENTS, base_rps))
 
     print("触发故障 →")
     try:
@@ -351,8 +367,11 @@ def run_case(mode):
     print("-" * 58)
     period = INTER + spec["per_check"]
     print("开始异常    : %s（第一次检查失败，状态变成 UP %d/%d）" % (first_fail, FALL - 1, FALL))
+    how_fail = {"rst": "立即 ECONNREFUSED，几乎不等待",
+                "stop": "等满 timeout connect",
+                "drop": "等满 timeout check"}[mode]
     print("单次检查耗时: %ds（%s）→ 实际检查周期 %.0fs（= inter 5s + 该耗时）"
-          % (spec["per_check"], "timeout connect" if mode == "stop" else "timeout check", period))
+          % (spec["per_check"], how_fail, period))
     print("完全摘除    : %s（%d 次连续失败，期望 (fall-1)×周期 = %.0fs，加相位抖动上限 %.0fs）"
           % (t_down, FALL, (FALL - 1) * period, FALL * period))
     print("摘除窗口    : %s（两者之差 = 用户暴露在故障下的时长）" % window)
@@ -490,7 +509,7 @@ def main():
                      c["rps"] or 0, c["max_ms"]))
         ws = [r["window_s"] for r in results if r["window_s"]]
         if len(ws) >= 2:
-            print("\n同一个 fall 3，换 %d 种坏法：窗口 %s（各差 %.1f 倍）"
+            print("\n同一个 fall 3，换 %d 种坏法：窗口 %s（最大/最小 = %.1f 倍）"
                   % (len(ws), " → ".join("%.1fs" % w for w in ws),
                      max(ws) / min(ws) if min(ws) else 0))
             print("摘除窗口 = (fall-1) × (inter + 单次检查耗时)。真正决定 RTO 的不是 fall，")
