@@ -155,12 +155,25 @@ put "$SG_DB" Ingress '[{"Protocol":"TCP","Port":"3306","SecurityGroupId":"'"$SG_
                     {"Protocol":"TCP","Port":"9092","SecurityGroupId":"'"$SG_APP"'","Action":"ACCEPT"}]'
 ```
 
-**3.3 CLB（跨可用区、无状态、健康检查参数见下）**
+**3.3 CLB（默认内网型：0 元；公网型才收费）**
+
+> 计费事实：内网型 CLB 不收实例费也不收公网网络费；公网型广州 ¥0.2/小时，闲置照收。
+> 参数事实：可用区是 `MasterZoneId` / `SlaveZoneId`（不是 MasterZone / Zone），
+> 且文档写明**仅适用于公网且 IPv4**——内网型 CLB 的可用区由 SubnetId 决定。
 
 ```bash
-tccli clb CreateLoadBalancer --cli-unfold-argument --LoadBalancerName clb-api \
-  --LoadBalancerType OPEN --AddressIPVersion IPV4 --VpcId $VPC \
-  --MasterZone ap-guangzhou-3 --Zone ap-guangzhou-3 --Zone ap-guangzhou-4 --region ap-guangzhou
+SUB=$(tccli vpc DescribeSubnets --region ap-guangzhou | python3 -c '
+import sys,json
+for s in json.load(sys.stdin)["SubnetSet"]:
+    if s["SubnetName"]=="pub-a": print(s["SubnetId"]); break')
+
+tccli clb CreateLoadBalancer --LoadBalancerType INTERNAL --Forward 1 \
+  --LoadBalancerName clb-api --VpcId $VPC --SubnetId $SUB --region ap-guangzhou
+
+tccli clb CreateListener --LoadBalancerId <lb-xxx> --Protocol TCP --Ports '[443]' \
+  --Scheduler WRR --SessionExpireTime 0 \
+  --HealthCheck '{"HealthSwitch":1,"TimeOut":2,"IntervalTime":5,"HealthNum":2,"UnHealthNum":3}' \
+  --region ap-guangzhou
 ```
 
 监听器与健康检查：HTTPS:443，健康检查 5s × 未健康阈值 3 = 摘除窗口 15s；会话保持 = 关；优雅摘除 30s。
