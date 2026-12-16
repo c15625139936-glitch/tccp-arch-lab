@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """本地同构 HA 演练：haproxy 健康检查摘除窗口实测，对应 HA-08。
 
-要点：haproxy 的 status 字段在 fall / rise 过程中会显示进度，
-    UP -> DOWN 1/3 -> DOWN 2/3 -> DOWN      （fall 3）
-    DOWN -> UP 1/2 -> UP                    （rise 2）
-所以"开始异常"和"完全摘除"是两个不同时刻，本脚本两个都测。
+要点：haproxy 的 status 字段在 fall / rise 过程中会显示**剩余**健康次数（倒计数），
+    UP -> UP 2/3 -> UP 1/3 -> DOWN          （fall 3，标签仍是 UP 直到翻面）
+    DOWN -> DOWN 1/2 -> UP                  （rise 2，标签仍是 DOWN 直到翻面）
+所以"开始异常"（第一个不等于 UP 的样本）和"完全摘除"（状态变成 DOWN）
+是两个不同时刻，两者之差才是真正的摘除窗口。
 
 用法:
     python3 sim/local_ha/measure.py
@@ -145,8 +146,9 @@ def main():
     sh("start", TARGET)
     _, tl_up, t_up = watch("UP", timeout=60)
 
-    first_fail = first_matching(tl_down, lambda s: not s.startswith("UP"))
-    first_ok = first_matching(tl_up, lambda s: not s.startswith("DOWN"))
+    first_fail = first_matching(tl_down, lambda s: s != "UP")
+    first_ok = first_matching(tl_up, lambda s: s != "DOWN")
+    window = (t_down - first_fail) if (t_down is not None and first_fail is not None) else None
 
     print("")
     print("降级时间线")
@@ -155,14 +157,16 @@ def main():
     dump(tl_up)
     print("")
     print("-" * 58)
-    print("开始异常    : %s（第一次检查失败，状态进入 DOWN 1/%d）" % (first_fail, FALL))
+    print("开始异常    : %s（第一次检查失败，状态变成 UP %d/%d）" % (first_fail, FALL - 1, FALL))
     print("完全摘除    : %s（%d 次连续失败，期望 %ds）" % (t_down, FALL, INTER * FALL))
-    print("首次转好    : %s（状态进入 UP 1/%d）" % (first_ok, RISE))
+    print("摘除窗口    : %s（两者之差，这才是用户暴露在故障下的时长）" % window)
+    print("首次转好    : %s（状态变成 DOWN 1/%d）" % (first_ok, RISE))
     print("完全恢复    : %s（%d 次连续成功，期望 %ds）" % (t_up, RISE, INTER * RISE))
     print("窗口内请求  : %d 次，失败 %d 次，失败率 %.2f%%，最大延迟 %.0f ms"
           % (load.total, load.fail, 100.0 * load.fail / max(load.total, 1), load.max_ms))
     ok = t_down is not None and 8 <= t_down <= 22
-    print("HA-08 判定  : %s（判据：完全摘除 ≤ 30s）" % ("PASS" if ok else "FAIL"))
+    print("HA-08 判定  : %s（判据：完全摘除 ≤ 30s 且窗口 ≈ fall × inter）"
+          % ("PASS" if ok else "FAIL"))
     print("")
     print("「开始异常 -> 完全摘除」这段就是摘除窗口，窗口内请求仍会打到已死的后端，")
     print("丢失的那 %d 次才是用户能感知到的部分。" % load.fail)

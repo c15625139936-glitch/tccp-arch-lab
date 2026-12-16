@@ -1,0 +1,82 @@
+{
+  "scenario": "local_ha_haproxy",
+  "kind": "同构替代，非腾讯云 CLB 实测（内网 CLB 需账户余额）",
+  "run_at": "2026-12-16",
+  "topology": {
+    "lb": "haproxy 2.9-alpine",
+    "backends": 4,
+    "az_a": [
+      "app-a1",
+      "app-a2"
+    ],
+    "az_b": [
+      "app-b1",
+      "app-b2"
+    ]
+  },
+  "health_check": {
+    "inter_s": 5,
+    "fall": 3,
+    "rise": 2,
+    "timeout_s": 2
+  },
+  "retry_policy": {
+    "retries": 3,
+    "redispatch": true
+  },
+  "timeline_degrade": [
+    [
+      0.2,
+      "UP"
+    ],
+    [
+      2.6,
+      "UP 2/3"
+    ],
+    [
+      9.2,
+      "UP 1/3"
+    ],
+    [
+      16.2,
+      "DOWN"
+    ]
+  ],
+  "timeline_recover": [
+    [
+      0.0,
+      "DOWN"
+    ],
+    [
+      1.6,
+      "DOWN 1/2"
+    ],
+    [
+      6.5,
+      "UP"
+    ]
+  ],
+  "first_fail_s": 2.6,
+  "fully_drained_s": 16.2,
+  "drain_window_s": 13.6,
+  "first_healthy_s": 1.6,
+  "fully_recovered_s": 6.5,
+  "load": {
+    "total": 829,
+    "failed": 8,
+    "ratio": 0.0097,
+    "max_latency_ms": 2008
+  },
+  "expected": {
+    "drain_s": 15,
+    "recover_s": 10,
+    "sim_s1_error_ratio": 0.0058
+  },
+  "verdict": "PASS",
+  "notes": [
+    "haproxy 状态是倒计数：UP 2/3 -> UP 1/3 -> DOWN，标签在翻面前不变",
+    "摘除窗口 13.6s 与 fall×inter=15s 对齐，差值来自检查相位",
+    "错误率 0.97% 与仿真 S1 的 0.58% 同量级",
+    "最大延迟 2008ms 撞上 connect timeout 2s：故障第一信号是延迟抬升而非错误率"
+  ]
+}
