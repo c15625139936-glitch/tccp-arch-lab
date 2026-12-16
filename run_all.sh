@@ -45,7 +45,7 @@ need = [
     ("failover_sim",    "多可用区故障演练",     False),
     ("eda_sim",         "事件驱动对账仿真",     False),
     ("cost_bep",        "成本盈亏平衡",         False),
-    ("local_ha",        "本地同构 HA",          True),
+    ("local_ha",        "本地同构 HA（rst+drop）", True),
     ("local_k8s",       "本地 K8s 演练",        True),
     ("local_data",      "本地数据层一致性",      True),
 ]
