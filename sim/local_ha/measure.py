@@ -52,7 +52,9 @@ MODES = {
         "title": "RST（进程退出、端口关闭，容器还活着）",
         "how": "docker compose exec app-a1 nginx -s stop —— 监听 socket 关闭，SYN 收到 RST",
         "per_check": 0,     # 立即 ECONNREFUSED，几乎不花时间
-        "expect": (7, 13),
+        # 窗口 = (3-1) × (5+0) = 10s，而且比另两档更"准"：
+        # 检查立即失败，相位抖动只影响"从破坏到第一次发现"，不影响窗口本身
+        "expect": (8, 12),
     },
     "stop": {
         "title": "L3 黑洞（容器停掉，IP 不可达）",
