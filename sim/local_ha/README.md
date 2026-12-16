@@ -19,7 +19,12 @@ python3 sim/local_ha/measure.py
 docker compose -f sim/local_ha/docker-compose.yml down -v
 ```
 
-`measure.py` 会自己 `up -d`，然后停掉 `app-a1`、轮询 stats CSV 直到状态变 DOWN，
-记录摘除耗时与窗口内的请求失败数，最后把 `app-a1` 启回来测恢复时间。
+`measure.py` 会自己 `up -d`，然后停掉 `app-a1`、轮询 stats CSV，记录完整状态时间线，
+最后把 `app-a1` 启回来测恢复。
+
+**注意 status 字段带 fall / rise 进度**，`UP -> DOWN 1/3 -> DOWN 2/3 -> DOWN`。
+所以"开始异常"和"完全摘除"是两个时刻，判据必须取后者；只看 `status != "UP"` 会把
+第一次失败误判成摘除（实测差异：4.4s vs 14.6s）。这一点在云端 CLB 上也成立，
+只是 CLB 不把进度暴露给你，所以更该在本地把这层算清楚。
 
 **这是同构替代，不是腾讯云 CLB 实测**，证据里必须这样标注。

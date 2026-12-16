@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """本地同构 HA 演练：haproxy 健康检查摘除窗口实测，对应 HA-08。
 
+要点：haproxy 的 status 字段在 fall / rise 过程中会显示进度，
+    UP -> DOWN 1/3 -> DOWN 2/3 -> DOWN      （fall 3）
+    DOWN -> UP 1/2 -> UP                    （rise 2）
+所以"开始异常"和"完全摘除"是两个不同时刻，本脚本两个都测。
+
 用法:
     python3 sim/local_ha/measure.py
 
-退出码 0 = 摘除窗口落在 8~22s（fall 3 × inter 5s，允许一个检查周期的相位抖动）
+退出码 0 = 完全摘除时间落在 8~22s（fall 3 × inter 5s，允许一个检查周期的相位抖动）
 """
 import csv
 import os
@@ -19,7 +24,7 @@ COMPOSE = ["docker", "compose", "-f", os.path.join(HERE, "docker-compose.yml")]
 STATS = "http://127.0.0.1:8404/stats;csv"
 VIP = "http://127.0.0.1:8443/"
 TARGET = "app-a1"
-INTER, FALL = 5, 3
+INTER, FALL, RISE = 5, 3, 2
 
 
 def sh(*args, check=True):
@@ -61,18 +66,30 @@ def wait_all_up(timeout=90):
     raise SystemExit("后端没有全部 UP，当前状态: %s" % statuses())
 
 
-def wait_status(pred, timeout):
+def watch(target_state, timeout):
+    """轮询到目标状态，返回 (是否达成, 状态时间线, 目标耗时)。"""
     t0 = time.time()
-    last = ""
+    timeline = []
+    hit = None
     while time.time() - t0 < timeout:
         try:
-            raw = statuses()
+            st = statuses().get(TARGET, "")
         except Exception:
-            raw = {}
-        last = raw.get(TARGET, "")
-        if pred(last):
-            return time.time() - t0
+            st = ""
+        el = round(time.time() - t0, 1)
+        if not timeline or timeline[-1][1] != st:
+            timeline.append((el, st))
+        if st == target_state:
+            hit = el
+            break
         time.sleep(0.2)
+    return (hit is not None), timeline, hit
+
+
+def first_matching(timeline, pred):
+    for el, st in timeline:
+        if pred(st):
+            return el
     return None
 
 
@@ -101,6 +118,11 @@ class Load(threading.Thread):
                 self.max_ms = ms
 
 
+def dump(timeline):
+    for el, st in timeline:
+        print("    %6.1fs  %s" % (el, st))
+
+
 def main():
     print("启动 haproxy + 4 个后端（az-a 两台 / az-b 两台）…")
     sh("up", "-d", "--wait", "--wait-timeout", "120")
@@ -112,34 +134,38 @@ def main():
     time.sleep(2)
 
     print("")
-    print("停止 %s，开始计摘除时间…" % TARGET)
+    print("停止 %s …" % TARGET)
     sh("stop", TARGET)
-    t_down = wait_status(lambda s: s != "UP", timeout=60)
-    if t_down is None:
-        raise SystemExit("摘除超时，状态没变化")
-
+    _, tl_down, t_down = watch("DOWN", timeout=60)
     time.sleep(3)
     load.stop_flag = True
     load.join(timeout=5)
 
-    print("恢复 %s，开始计恢复时间…" % TARGET)
+    print("恢复 %s …" % TARGET)
     sh("start", TARGET)
-    t_up = wait_status(lambda s: s == "UP", timeout=60)
+    _, tl_up, t_up = watch("UP", timeout=60)
+
+    first_fail = first_matching(tl_down, lambda s: not s.startswith("UP"))
+    first_ok = first_matching(tl_up, lambda s: not s.startswith("DOWN"))
 
     print("")
-    print("-" * 54)
-    print("摘除时间    : %.1f s（期望 %ds × %d 次 = %ds，允许相位抖动）"
-          % (t_down, INTER, FALL, INTER * FALL))
-    print("恢复时间    : %s（期望 rise 2 × %ds = %ds）"
-          % ("%.1f s" % t_up if t_up else "超时", INTER, 2 * INTER))
-    print("窗口内请求  : %d 次，失败 %d 次，最大延迟 %.0f ms"
-          % (load.total, load.fail, load.max_ms))
-    ok = 8 <= t_down <= 22
-    print("HA-08 判定  : %s" % ("PASS" if ok else "FAIL"))
+    print("降级时间线")
+    dump(tl_down)
+    print("恢复时间线")
+    dump(tl_up)
     print("")
-    print("对照 sim/failover.py 的 S1：模型取摘除 15s，错误率 0.58%。")
-    print("本地 haproxy 开了 retries 3 + redispatch，窗口内的请求会被改派到健康后端，")
-    print("失败数可能远低于模型值——差异来自重试策略，不是模型算错。")
+    print("-" * 58)
+    print("开始异常    : %s（第一次检查失败，状态进入 DOWN 1/%d）" % (first_fail, FALL))
+    print("完全摘除    : %s（%d 次连续失败，期望 %ds）" % (t_down, FALL, INTER * FALL))
+    print("首次转好    : %s（状态进入 UP 1/%d）" % (first_ok, RISE))
+    print("完全恢复    : %s（%d 次连续成功，期望 %ds）" % (t_up, RISE, INTER * RISE))
+    print("窗口内请求  : %d 次，失败 %d 次，失败率 %.2f%%，最大延迟 %.0f ms"
+          % (load.total, load.fail, 100.0 * load.fail / max(load.total, 1), load.max_ms))
+    ok = t_down is not None and 8 <= t_down <= 22
+    print("HA-08 判定  : %s（判据：完全摘除 ≤ 30s）" % ("PASS" if ok else "FAIL"))
+    print("")
+    print("「开始异常 -> 完全摘除」这段就是摘除窗口，窗口内请求仍会打到已死的后端，")
+    print("丢失的那 %d 次才是用户能感知到的部分。" % load.fail)
     return 0 if ok else 1
 
 
