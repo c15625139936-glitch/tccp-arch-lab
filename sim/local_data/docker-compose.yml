@@ -79,6 +79,19 @@ services:
     depends_on:
       - pg-primary
 
+  # 单连接基线：严格串行，用来暴露每笔提交的协议成本（16 连接会把同步的等待藏起来）
+  load-pg-serial:
+    image: postgres:16-alpine
+    container_name: ld-load-pg-serial
+    environment:
+      PGPASSWORD: labpass
+    entrypoint: ["/bin/sh", "/sql/load-serial.sh"]
+    volumes:
+      - ./ledger.sql:/sql/ledger.sql:ro
+      - ./load-serial.sh:/sql/load-serial.sh:ro
+    networks:
+      - az-a
+
   redis-primary:
     image: redis:7-alpine
     container_name: ld-redis-primary
