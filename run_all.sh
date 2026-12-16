@@ -36,10 +36,48 @@ echo "############ 5/6 成本盈亏平衡 ############"
 python3 -B cost/bep.py arch/topology.yaml
 
 echo
+echo "############ 6/6 证据文件体检（不需要 docker） ############"
+python3 -B - <<'PYEOF'
+import json, os, sys
+need = [
+    ("arch_gate_1.0",   "架构闸门·设计版",     False),
+    ("arch_gate_0.9-bad", "架构闸门·变异版",   False),
+    ("failover_sim",    "多可用区故障演练",     False),
+    ("eda_sim",         "事件驱动对账仿真",     False),
+    ("cost_bep",        "成本盈亏平衡",         False),
+    ("local_ha",        "本地同构 HA",          True),
+    ("local_k8s",       "本地 K8s 演练",        True),
+    ("local_data",      "本地数据层一致性",      True),
+]
+bad = 0
+for name, desc, needs_docker in need:
+    path = os.path.join("evidence", name + ".json")
+    tag = "docker" if needs_docker else "离线"
+    if not os.path.exists(path):
+        print("  MISS %-20s %-18s [%s] 缺文件 %s" % (name, desc, tag, path))
+        bad += 1
+        continue
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception as e:
+        print("  BAD  %-20s %-18s [%s] 不是合法 JSON: %s" % (name, desc, tag, e))
+        bad += 1
+        continue
+    when = d.get("generated_at", "?")
+    print("  ok   %-20s %-18s [%s] %s  %.1fKB" % (name, desc, tag, when, os.path.getsize(path) / 1024))
+if bad:
+    print("!! %d 份证据缺失或损坏；离线组可以在此机重跑，[docker] 组要在装了 docker 的机器上跑" % bad)
+    sys.exit(1)
+print("  全部证据在位。离线组可随时用 run_all.sh 重算；[docker] 组见 sim/*/README.md 的复现步骤")
+PYEOF
+[ $? -ne 0 ] && { echo "!! 证据体检没过"; exit 1; }
+
+echo
 echo "############ 附带：重新生成开通手册 ############"
 python3 -B arch/plan.py arch/topology.yaml > arch/runbook.md
 echo "[out] arch/runbook.md（$(wc -l < arch/runbook.md) 行）"
 
 echo
 echo "=========== 全部通过 ==========="
-echo "证据：evidence/arch_gate_1.0.json / arch_gate_0.9-bad.json / failover_sim.json / eda_sim.json / cost_bep.json"
+echo "证据：evidence/ 下 8 份（离线 5 份 + docker 3 份），见上面体检表"
