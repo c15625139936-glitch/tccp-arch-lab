@@ -116,9 +116,14 @@ def wait_all_healthy(timeout=90):
     return wait_all_up(timeout=timeout)
 
 
-def watch(target_state, timeout):
-    """轮询到目标状态，返回 (是否达成, 状态时间线, 目标耗时)。"""
-    t0 = time.time()
+def watch(target_state, timeout, t0=None):
+    """轮询到目标状态，返回 (是否达成, 状态时间线, 目标耗时)。
+
+    t0 可以指定，让"注入故障"和"开始观测"共用同一个时钟。否则注入命令本身的耗时
+    （`docker compose stop` 要发 SIGTERM、等容器退出，约 1s）会把窗口吃掉：
+    观测一开始状态就已经是 `UP 2/3`，"开始异常"被截到 0.0，窗口量成 13.2 而不是 14.0。
+    """
+    t0 = t0 or time.time()
     timeline = []
     hit = None
     while time.time() - t0 < timeout:
@@ -141,6 +146,26 @@ def first_matching(timeline, pred):
         if pred(st):
             return el
     return None
+
+
+def break_async(mode):
+    """在后台线程里注入故障，让观测能从注入的第一毫秒就开始。
+
+    为什么必须并行：`docker compose stop` 自己要约 1 秒（发 SIGTERM、等容器退出）。
+    串行执行的话，观测开始时状态已经是 `UP 2/3` —— 第一次失败的那 7 秒被整个吃掉，
+    窗口会量成 13.2s 而不是 14.0s。这就是"量具比被量对象还慢"。
+    """
+    box = {}
+
+    def run():
+        try:
+            break_target(mode)
+        except BaseException as e:      # noqa: BLE001
+            box["err"] = e
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    return th, box
 
 
 def break_target(mode):
@@ -338,9 +363,14 @@ def run_case(mode):
 
     print("触发故障 →")
     try:
-        break_target(mode)
-        load.mark_fault()
-        hit, tl_down, t_down = watch("DOWN", timeout=90)
+        # 注入与观测并行：注入命令自己要约 1s，串行会把第一个检查周期吃掉
+        t_break = time.time()
+        th, box = break_async(mode)
+        load.mark_fault()          # 故障起点就是注入起点，别等摘除完
+        hit, tl_down, t_down = watch("DOWN", timeout=90, t0=t_break)
+        th.join(timeout=30)
+        if "err" in box:
+            raise box["err"]
         time.sleep(2)
         load.stop()
         client = load.summary()
