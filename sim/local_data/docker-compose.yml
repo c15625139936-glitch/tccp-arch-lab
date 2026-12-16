@@ -1,0 +1,139 @@
+# 本地数据层一致性实验：PG 一主一备（流复制）+ Redis 一主一从。
+# 目的不是"跑起来"，而是量出**故障瞬间丢多少行**，以及换取零丢失要付多少延迟。
+#
+# 两个网络只是给容器贴"位置"标签并隔离网段；复制流量本来就要跨 AZ，
+# 所以从库同时挂在 az-a / az-b 上（主库只在 az-a）。这点和 local_ha 里
+# "只有 LB 跨两个网段"不同——那测的是流量入口，这里测的是数据复制链路。
+
+services:
+  pg-primary:
+    image: postgres:16-alpine
+    container_name: ld-pg-primary
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: labpass
+      POSTGRES_DB: recon
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - wal_keep_size=256MB
+    ports:
+      - "15432:5432"
+    volumes:
+      - ./pg-init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+    networks:
+      - az-a
+
+  pg-standby-init:
+    image: postgres:16-alpine
+    container_name: ld-pg-standby-init
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      PRIMARY_HOST: pg-primary
+    entrypoint: ["/bin/bash", "/scripts/standby-init.sh"]
+    volumes:
+      - pgdata-standby:/var/lib/postgresql/data
+      - ./standby-init.sh:/scripts/standby-init.sh:ro
+    networks:
+      - az-a
+      - az-b
+    depends_on:
+      - pg-primary
+
+  pg-standby:
+    image: postgres:16-alpine
+    container_name: ld-pg-standby
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: labpass
+      POSTGRES_DB: recon
+      PGDATA: /var/lib/postgresql/data
+    ports:
+      - "15433:5432"
+    volumes:
+      - pgdata-standby:/var/lib/postgresql/data
+    networks:
+      - az-a
+      - az-b
+    depends_on:
+      pg-standby-init:
+        condition: service_completed_successfully
+
+  # 压测端：pgbench 直连主库，16 个连接、自动提交，每个事务就是一条"对账流水"。
+  load-pg:
+    image: postgres:16-alpine
+    container_name: ld-load-pg
+    environment:
+      PGPASSWORD: labpass
+    entrypoint: ["/bin/sh", "/sql/load-pg.sh"]
+    volumes:
+      - ./ledger.sql:/sql/ledger.sql:ro
+      - ./load-pg.sh:/sql/load-pg.sh:ro
+    networks:
+      - az-a
+    depends_on:
+      - pg-primary
+
+  redis-primary:
+    image: redis:7-alpine
+    container_name: ld-redis-primary
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+    ports:
+      - "16379:6379"
+    networks:
+      - az-a
+
+  redis-replica:
+    image: redis:7-alpine
+    container_name: ld-redis-replica
+    command:
+      - redis-server
+      - --replicaof
+      - redis-primary
+      - "6379"
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+    ports:
+      - "16380:6379"
+    networks:
+      - az-a
+      - az-b
+    depends_on:
+      - redis-primary
+
+  load-redis:
+    image: redis:7-alpine
+    container_name: ld-load-redis
+    entrypoint: ["/bin/sh", "/sql/load-redis.sh"]
+    volumes:
+      - ./load-redis.sh:/sql/load-redis.sh:ro
+    networks:
+      - az-a
+    depends_on:
+      - redis-primary
+
+networks:
+  az-a:
+    ipam:
+      config:
+        - subnet: 172.29.1.0/24
+  az-b:
+    ipam:
+      config:
+        - subnet: 172.29.2.0/24
+
+volumes:
+  pgdata-standby:
