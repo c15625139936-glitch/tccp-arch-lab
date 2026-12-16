@@ -246,8 +246,7 @@ def run_case(mode):
         break_target(mode)
         hit, tl_down, t_down = watch("DOWN", timeout=90)
         time.sleep(2)
-        load.stop_flag = True
-        load.join(timeout=5)
+        load.stop()
         client = load.summary()
     finally:
         # 不管中途出什么事，都必须把它救回来，否则下一场从"已经坏了"的状态开始
