@@ -1,0 +1,51 @@
+services:
+  lb:
+    image: haproxy:2.9-alpine
+    container_name: lha-lb
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "8443:8443"
+      - "8404:8404"
+    networks:
+      - az-a
+      - az-b
+    depends_on:
+      - app-a1
+      - app-a2
+      - app-b1
+      - app-b2
+
+  app-a1:
+    image: nginx:alpine
+    container_name: lha-app-a1
+    networks:
+      - az-a
+
+  app-a2:
+    image: nginx:alpine
+    container_name: lha-app-a2
+    networks:
+      - az-a
+
+  app-b1:
+    image: nginx:alpine
+    container_name: lha-app-b1
+    networks:
+      - az-b
+
+  app-b2:
+    image: nginx:alpine
+    container_name: lha-app-b2
+    networks:
+      - az-b
+
+networks:
+  az-a:
+    ipam:
+      config:
+        - subnet: 172.28.1.0/24
+  az-b:
+    ipam:
+      config:
+        - subnet: 172.28.2.0/24
