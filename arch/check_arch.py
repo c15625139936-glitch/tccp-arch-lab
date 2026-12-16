@@ -15,7 +15,8 @@ import json
 import sys
 from pathlib import Path
 
-import yaml
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ylib import load_spec  # noqa: E402
 
 
 def net(cidr):
@@ -37,7 +38,7 @@ def az_capacity(t):
 
 
 def main(path):
-    t = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    t = load_spec(path)
     peak = t["slo"]["peak_qps"]
     cap = az_capacity(t)
     total_cap = sum(cap.values())

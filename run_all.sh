@@ -4,13 +4,17 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
-echo "############ 1/5 架构闸门（设计版，必须 26/26 全过） ############"
+echo "############ 0/6 解析器自检（有 pyyaml 才跑） ############"
+python3 -B arch/test_miniyaml.py || { echo "!! miniyaml 与 pyyaml 结果不一致，中止"; exit 1; }
+
+echo
+echo "############ 1/6 架构闸门（设计版，必须 26/26 全过） ############"
 python3 -B arch/check_arch.py arch/topology.yaml
 rc=$?
 if [ $rc -ne 0 ]; then echo "!! 设计版闸门红了，后面的结果不可信，中止"; exit 1; fi
 
 echo
-echo "############ 2/5 变异测试（坏设计必须红，否则闸门恒真） ############"
+echo "############ 2/6 变异测试（坏设计必须红，否则闸门恒真） ############"
 if python3 -B arch/check_arch.py arch/topology.bad.yaml > /tmp/bad_gate.log 2>&1; then
   echo "!! 坏设计竟然通过了 —— 闸门存在恒真断言，必须修"
   tail -5 /tmp/bad_gate.log
@@ -20,15 +24,15 @@ else
 fi
 
 echo
-echo "############ 3/5 多可用区故障演练 ############"
+echo "############ 3/6 多可用区故障演练 ############"
 python3 -B sim/failover.py arch/topology.yaml
 
 echo
-echo "############ 4/5 事件驱动对账仿真 ############"
+echo "############ 4/6 事件驱动对账仿真 ############"
 python3 -B sim/eda.py
 
 echo
-echo "############ 5/5 成本盈亏平衡 ############"
+echo "############ 5/6 成本盈亏平衡 ############"
 python3 -B cost/bep.py arch/topology.yaml
 
 echo

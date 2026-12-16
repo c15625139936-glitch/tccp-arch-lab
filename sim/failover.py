@@ -14,13 +14,14 @@ import json
 import sys
 from pathlib import Path
 
-import yaml
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ylib import load_spec  # noqa: E402
 
 SLO_DAYS = 30
 
 
 def load(path):
-    return yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    return load_spec(path)
 
 
 def run(t):
