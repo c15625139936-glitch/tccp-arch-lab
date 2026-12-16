@@ -438,7 +438,8 @@ def serial_commit_latency():
     return lat
 
 
-def settle_after_kill(kill_epoch, rate_timeline, serial_ms, load_service="load-pg"):
+def settle_after_kill(kill_epoch, rate_timeline, serial_ms, load_service="load-pg",
+                      stalled_standby=False):
     """断电之后的固定动作：故障发现 → 回放追平 → 提升 → 可写 → 收压测 → 取证结算。
 
     所有场景共用这一份，保证 A / B / D 的计量口径一模一样。
@@ -456,6 +457,13 @@ def settle_after_kill(kill_epoch, rate_timeline, serial_ms, load_service="load-p
         time.sleep(0.1)
     if t_detect is None:
         raise RuntimeError("90s 内从库没察觉到主库消失")
+    detect_note = None
+    if stalled_standby and t_detect > 5:
+        detect_note = ("本场从库是从 docker pause 里恢复的：walreceiver 在暂停期间没收到任何消息，"
+                       "恢复后要等 wal_receiver_timeout（默认 60s）才判定失联。这 %.0fs 是暂停语义"
+                       "加默认超时，不是复制延迟，不能当 RTO 用；真实环境靠外部探活（LB 5s×3）"
+                       "才不会等这么久。" % t_detect)
+        print("  ⚠ " + detect_note)
 
     # 先记下"断电瞬间回放到哪儿"，再等回放追平"已经收到了多少"——两者之差就是回放延迟
     mx_replayed, _ = ledger_stats(C_STANDBY)
@@ -510,6 +518,7 @@ def settle_after_kill(kill_epoch, rate_timeline, serial_ms, load_service="load-p
           % (t_detect, t_promote, t_write))
 
     return {
+        "detect_note": detect_note,
         "detect_s": round(t_detect or 0, 2),
         "promote_s": round(t_promote, 2),
         "writable_s": round(t_write or 0, 2),
@@ -652,7 +661,7 @@ def act_stall(sync):
     dc("unpause", "pg-standby", check=False)
     wait_until(lambda: container_state(C_STANDBY)[0] == "running", 30, "从库容器恢复运行", 0.2)
 
-    m = settle_after_kill(kill_epoch, warm, None)
+    m = settle_after_kill(kill_epoch, warm, None, stalled_standby=True)
     print("  单连接提交延迟         : 未测（本场不需要）")
     m.update({
         "mode": "sync" if sync else "async",
