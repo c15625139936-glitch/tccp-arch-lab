@@ -45,7 +45,11 @@ load_balancer:
   scheme: public
   azs: [ap-guangzhou-3, ap-guangzhou-4]
   listener: {protocol: HTTPS, port: 443, cert_id: "<你的证书ID>"}
-  health_check: {interval_s: 5, timeout_s: 2, unhealthy_threshold: 3, healthy_threshold: 2}
+  # timeout_s 是"连接超时"（连不上，2s 就判死）；timeout_check_s 是"检查整体超时"
+  # （连得上但不回应，要等满 5s）。两个形态的摘除窗口差一倍，本地实测：
+  #   L3 连不上  (3-1)×(5+2) = 14s｜L7 冻住  (3-1)×(5+5) = 20s
+  # 设计里只写 timeout_s 是不够的——L7 形态下真正决定窗口的是 timeout_check_s。
+  health_check: {interval_s: 5, timeout_s: 2, timeout_check_s: 5, unhealthy_threshold: 3, healthy_threshold: 2}
   session_persist: false          # 对账服务无状态，关会话保持才能真均衡
   draining_s: 30
 

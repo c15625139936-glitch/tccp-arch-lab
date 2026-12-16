@@ -225,6 +225,25 @@ class Load:
             if 0 <= i < len(per_sec):
                 per_sec[i] += 1
         # 故障后稳态：只看 t >= 故障触发 + 3s（跳过刚踩雷那一下）到压测端排空
+        # 形状：故障后是"悬崖"（连续归零）还是"锯齿"（零/活交替）
+        shape, zero_runs, zero_max = None, 0, 0
+        if tf is not None:
+            seg = per_sec[int(tf):]
+            cur = 0
+            for v in seg:
+                if v == 0:
+                    cur += 1
+                    zero_max = max(zero_max, cur)
+                else:
+                    if cur:
+                        zero_runs += 1
+                    cur = 0
+            if cur:
+                zero_runs += 1
+            if zero_max >= 10:
+                shape = "悬崖"
+            elif zero_max >= 1:
+                shape = "锯齿"
         post_fault_rps = None
         if tf is not None and elapsed - (tf + 3.0) > 1:
             n = sum(1 for t in times if t >= tf + 3.0)
@@ -243,6 +262,9 @@ class Load:
             "hung_over_25s": hung,
             "hangs": sorted(self.hangs)[:40],
             "per_sec_rps": per_sec,
+            "shape": shape,
+            "zero_max_s": zero_max,
+            "zero_runs": zero_runs,
             "post_fault_rps": post_fault_rps,
             "t_fault_s": None if self.t_fault is None else round(self.t_fault, 1),
             "client_timeout_s": self.timeout_s,
@@ -331,6 +353,9 @@ def run_case(mode):
     if ps:
         print("              逐秒 rps（故障在第 %.1fs 触发）：" % (client["t_fault_s"] or 0))
         print("                " + " ".join(str(v) for v in ps))
+    if client.get("shape"):
+        print("              形状：%s（最长连续零吞吐 %ds，共 %d 段归零）"
+              % (client["shape"], client["zero_max_s"], client["zero_runs"]))
     if client.get("post_fault_rps") is not None and base_rps > 0:
         print("              故障后稳态：%.1f rps = 基线的 %.0f%%（去掉刚踩雷的 3s）"
               % (client["post_fault_rps"], 100.0 * client["post_fault_rps"] / base_rps))
