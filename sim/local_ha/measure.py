@@ -165,6 +165,7 @@ class Load:
         self.total = 0
         self.fail = 0
         self.threads = []
+        self.hangs = []      # (相对起始时刻, 耗时ms)：挂住是从第几秒开始的
         self.t_start = None
         self.t_stop = None
 
@@ -183,6 +184,8 @@ class Load:
                 self.lat.append(ms)
                 if not ok:
                     self.fail += 1
+                if ms >= 25000:
+                    self.hangs.append((round(t0 - (self.t_start or t0), 1), round(ms)))
 
     def start(self):
         self.t_start = time.time()
@@ -219,6 +222,7 @@ class Load:
             "p95_ms": round(p95, 0),
             "client_timeout_hits": slow,
             "hung_over_25s": hung,
+            "hangs": sorted(self.hangs)[:40],
             "client_timeout_s": self.timeout_s,
             "elapsed_s": round(elapsed, 1),
         }
@@ -296,8 +300,14 @@ def run_case(mode):
     print("              延迟 p50 %.0f ms / p95 %.0f ms / 最大 %.0f ms"
           % (client["p50_ms"], client["p95_ms"], client["max_ms"]))
     if client["hung_over_25s"]:
-        print("              其中 %d 次挂满 25s 以上 —— 请求已经发出去了，"
-              "retries/redispatch 对已发出的请求无效" % client["hung_over_25s"])
+        hs = [h[0] for h in client["hangs"]]
+        print("              其中 %d 次挂满 25s 以上（第 %.1fs ~ %.1fs 之间发出，"
+              "≈ 并发数 %d）" % (client["hung_over_25s"], min(hs), max(hs), client["clients"]))
+        print("              请求已经发出去了，retries/redispatch 对已发出的请求无效")
+    if client["rps"] and base_rps > 0:
+        ideal = client["clients"] * 1000.0 / max(client["p50_ms"], 0.1)
+        print("              按 p50 推算 %d 并发本应能跑 %.0f rps，实测 %.0f rps（%.0f%%）"
+              % (client["clients"], ideal, client["rps"], 100.0 * client["rps"] / ideal))
 
     lo, hi = spec["expect"]
     ok = t_down is not None and lo <= t_down <= hi
