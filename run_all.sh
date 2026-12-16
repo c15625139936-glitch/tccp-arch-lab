@@ -49,13 +49,16 @@ need = [
     ("local_k8s",       "本地 K8s 演练",        True),
     ("local_data",      "本地数据层一致性",      True),
 ]
-bad = 0
+bad = warn = 0
 for name, desc, needs_docker in need:
     path = os.path.join("evidence", name + ".json")
     tag = "docker" if needs_docker else "离线"
     if not os.path.exists(path):
         print("  MISS %-20s %-18s [%s] 缺文件 %s" % (name, desc, tag, path))
-        bad += 1
+        if needs_docker:
+            warn += 1
+        else:
+            bad += 1
         continue
     try:
         with open(path, encoding="utf-8") as f:
@@ -64,12 +67,14 @@ for name, desc, needs_docker in need:
         print("  BAD  %-20s %-18s [%s] 不是合法 JSON: %s" % (name, desc, tag, e))
         bad += 1
         continue
-    when = d.get("generated_at", "?")
+    when = d.get("generated_at") or d.get("run_at") or "-"
     print("  ok   %-20s %-18s [%s] %s  %.1fKB" % (name, desc, tag, when, os.path.getsize(path) / 1024))
 if bad:
-    print("!! %d 份证据缺失或损坏；离线组可以在此机重跑，[docker] 组要在装了 docker 的机器上跑" % bad)
+    print("!! %d 份离线证据缺失或损坏 —— 这五组本机就能重跑（不带 --only）" % bad)
     sys.exit(1)
-print("  全部证据在位。离线组可随时用 run_all.sh 重算；[docker] 组见 sim/*/README.md 的复现步骤")
+if warn:
+    print("  注意：%d 份 [docker] 证据不在，说明这台机器没跑过本地实验；离线结论不受影响" % warn)
+print("  离线五组齐全，run_all.sh 可随时重算；[docker] 组见 sim/*/README.md 的复现步骤")
 PYEOF
 [ $? -ne 0 ] && { echo "!! 证据体检没过"; exit 1; }
 
