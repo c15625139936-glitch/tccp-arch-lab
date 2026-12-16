@@ -43,6 +43,7 @@ VIP = "http://127.0.0.1:8443/"
 TARGET = "app-a1"
 INTER, FALL, RISE, TIMEOUT_CHECK = 5, 3, 2, 5
 CLIENT_TIMEOUT = 2.0   # 客户端单次请求超时，--client-timeout 可改
+CLIENTS = 1            # 并发客户端数，--clients 可改
 
 MODES = {
     "stop": {
@@ -146,17 +147,28 @@ def heal_target(mode):
         sh("unpause", TARGET)
 
 
-class Load(threading.Thread):
-    def __init__(self, timeout_s=2.0):
-        super().__init__(daemon=True)
+class Load:
+    """并发压测端：N 个线程各自串行打 VIP，模拟 N 个并发用户。
+
+    为什么必须并发：单线程一次只有一个 in-flight 请求，那个请求挂住的时候，
+    没有别的请求能同时挂。于是"25% 的请求挂 30 秒"会被压缩成"整段时间里只挂了 1 个"，
+    失败率看上去只有 0.3%，而真实用户是各自挂住。并发度不够，量出来的就是压测端的形状，
+    不是系统的形状。
+    """
+
+    def __init__(self, timeout_s=2.0, clients=1):
         self.timeout_s = timeout_s
+        self.clients = clients
         self.stop_flag = False
+        self.lock = threading.Lock()
+        self.lat = []
         self.total = 0
         self.fail = 0
-        self.max_ms = 0.0
-        self.lat = []
+        self.threads = []
+        self.t_start = None
+        self.t_stop = None
 
-    def run(self):
+    def _worker(self):
         while not self.stop_flag:
             t0 = time.time()
             try:
@@ -166,26 +178,49 @@ class Load(threading.Thread):
             except Exception:
                 ok = False
             ms = (time.time() - t0) * 1000
-            self.total += 1
-            self.lat.append(ms)
-            if not ok:
-                self.fail += 1
-            if ms > self.max_ms:
-                self.max_ms = ms
+            with self.lock:
+                self.total += 1
+                self.lat.append(ms)
+                if not ok:
+                    self.fail += 1
+
+    def start(self):
+        self.t_start = time.time()
+        for _ in range(self.clients):
+            t = threading.Thread(target=self._worker, daemon=True)
+            t.start()
+            self.threads.append(t)
+
+    def stop(self):
+        self.stop_flag = True
+        self.t_stop = time.time()
+        # 挂住的请求要等它自己超时，但最多等这么久，别把整场拖死
+        deadline = time.time() + min(self.timeout_s + 5, 40)
+        for t in self.threads:
+            t.join(timeout=max(0.1, deadline - time.time()))
 
     def summary(self):
-        lat = sorted(self.lat) or [0.0]
+        with self.lock:
+            lat = sorted(self.lat) or [0.0]
+            total, fail = self.total, self.fail
+        elapsed = (self.t_stop or time.time()) - (self.t_start or time.time())
         p50 = lat[len(lat) // 2]
-        # 客户端超时设成 2s，所以这里数的是"撞到超时墙"的请求，不是真实挂多久
-        slow = sum(1 for x in self.lat if x >= self.timeout_s * 1000 * 0.95)
+        p95 = lat[int(len(lat) * 0.95)] if len(lat) > 1 else lat[0]
+        slow = sum(1 for x in lat if x >= self.timeout_s * 1000 * 0.95)
+        hung = sum(1 for x in lat if x >= 25000)
         return {
-            "requests": self.total,
-            "failures": self.fail,
-            "fail_pct": round(100.0 * self.fail / max(self.total, 1), 2),
-            "max_ms": round(self.max_ms, 0),
+            "clients": self.clients,
+            "requests": total,
+            "failures": fail,
+            "fail_pct": round(100.0 * fail / max(total, 1), 2),
+            "rps": round(total / elapsed, 1) if elapsed > 0 else None,
+            "max_ms": round(lat[-1], 0),
             "p50_ms": round(p50, 0),
+            "p95_ms": round(p95, 0),
             "client_timeout_hits": slow,
+            "hung_over_25s": hung,
             "client_timeout_s": self.timeout_s,
+            "elapsed_s": round(elapsed, 1),
         }
 
 
@@ -202,7 +237,7 @@ def run_case(mode):
     wait_all_healthy()
     print("全部后端 UP，开始施压…")
 
-    load = Load(timeout_s=CLIENT_TIMEOUT)
+    load = Load(timeout_s=CLIENT_TIMEOUT, clients=CLIENTS)
     load.start()
     time.sleep(2)
 
@@ -244,12 +279,14 @@ def run_case(mode):
     print("摘除窗口    : %s（两者之差 = 用户暴露在故障下的时长）" % window)
     print("首次转好    : %s（状态变成 DOWN 1/%d）" % (first_ok, RISE))
     print("完全恢复    : %s（%d 次连续成功，期望 %ds）" % (t_up, RISE, INTER * RISE))
-    print("客户端      : %d 次请求，失败 %d 次（%.2f%%），p50 %.0f ms，最大 %.0f ms"
-          % (client["requests"], client["failures"], client["fail_pct"],
-             client["p50_ms"], client["max_ms"]))
-    if mode == "drop":
-        print("             其中 %d 次撞满客户端 2s 超时墙 —— 请求发出去了，没有回应，"
-              "retries/redispatch 救不了" % client["client_timeout_hits"])
+    print("客户端      : %d 个并发，%d 次请求（%.1f rps），失败 %d 次（%.2f%%）"
+          % (client["clients"], client["requests"], client["rps"] or 0,
+             client["failures"], client["fail_pct"]))
+    print("              延迟 p50 %.0f ms / p95 %.0f ms / 最大 %.0f ms"
+          % (client["p50_ms"], client["p95_ms"], client["max_ms"]))
+    if client["hung_over_25s"]:
+        print("              其中 %d 次挂满 25s 以上 —— 请求已经发出去了，"
+              "retries/redispatch 对已发出的请求无效" % client["hung_over_25s"])
 
     lo, hi = spec["expect"]
     ok = t_down is not None and lo <= t_down <= hi
@@ -310,11 +347,15 @@ def main():
     ap.add_argument("--client-timeout", type=float, default=2.0,
                     help="客户端单次请求超时秒数。默认 2s 与 timeout connect 撞在一起，"
                          "看不出两种形态的差别；设 35s 才看得到黑洞下请求真的挂多久")
+    ap.add_argument("--clients", type=int, default=1,
+                    help="并发客户端数。默认 1 是串行，会把「挂住占比」压成「只挂了 1 个」，"
+                         "量出来的是压测端的形状而不是系统的形状")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
 
-    global CLIENT_TIMEOUT
+    global CLIENT_TIMEOUT, CLIENTS
     CLIENT_TIMEOUT = args.client_timeout
+    CLIENTS = args.clients
     want = ALIAS.get(args.mode, args.mode)
     modes = ["stop", "drop"] if want == "both" else [want]
 
