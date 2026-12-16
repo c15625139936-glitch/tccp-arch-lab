@@ -129,10 +129,30 @@ SG_DB=$(awk '$1=="sg-db"{print $2}' /tmp/sg.txt)
 
 **3.2 用 CLI 写规则**（内网规则引用安全组 ID，不写裸 IP 段）
 
+> 实测：`CreateSecurityGroupPolicies` 的 `SecurityGroupPolicySet` **一次只能给一个方向**，
+> 同传 Ingress + Egress 报 `InvalidParameter.Coexist`。所以每个组要调两次。
+
 ```bash
-tccli vpc CreateSecurityGroupPolicies --SecurityGroupId "$SG_CLB" --region ap-guangzhou \
-  --SecurityGroupPolicySet '{"Ingress":[{"Protocol":"TCP","Port":"443","CidrBlock":"0.0.0.0/0","Action":"ACCEPT"}],
-                            "Egress":[{"Protocol":"TCP","Port":"8080","SecurityGroupId":"'$SG_APP'","Action":"ACCEPT"}]}'
+put() {  # $1=sgId $2=Ingress|Egress $3=规则数组
+  tccli vpc CreateSecurityGroupPolicies --region ap-guangzhou \
+    --SecurityGroupId "$1" --SecurityGroupPolicySet "{\"$2\":$3}" > /dev/null \
+    && echo "OK   $1 $2" || echo "FAIL $1 $2"
+}
+
+# 公网入口：放 443 进来，只允许去应用层 8080
+put "$SG_CLB" Ingress '[{"Protocol":"TCP","Port":"443","CidrBlock":"0.0.0.0/0","Action":"ACCEPT"}]'
+put "$SG_CLB" Egress  '[{"Protocol":"TCP","Port":"8080","SecurityGroupId":"'"$SG_APP"'","Action":"ACCEPT"}]'
+
+# 应用层：只收 CLB，只去数据层三个端口
+put "$SG_APP" Ingress '[{"Protocol":"TCP","Port":"8080","SecurityGroupId":"'"$SG_CLB"'","Action":"ACCEPT"}]'
+put "$SG_APP" Egress  '[{"Protocol":"TCP","Port":"3306","SecurityGroupId":"'"$SG_DB"'","Action":"ACCEPT"},
+                     {"Protocol":"TCP","Port":"6379","SecurityGroupId":"'"$SG_DB"'","Action":"ACCEPT"},
+                     {"Protocol":"TCP","Port":"9092","SecurityGroupId":"'"$SG_DB"'","Action":"ACCEPT"}]'
+
+# 数据层：只收应用层，出站不配（有状态，回包自动放通）
+put "$SG_DB" Ingress '[{"Protocol":"TCP","Port":"3306","SecurityGroupId":"'"$SG_APP"'","Action":"ACCEPT"},
+                    {"Protocol":"TCP","Port":"6379","SecurityGroupId":"'"$SG_APP"'","Action":"ACCEPT"},
+                    {"Protocol":"TCP","Port":"9092","SecurityGroupId":"'"$SG_APP"'","Action":"ACCEPT"}]'
 ```
 
 **3.3 CLB（跨可用区、无状态、健康检查参数见下）**
