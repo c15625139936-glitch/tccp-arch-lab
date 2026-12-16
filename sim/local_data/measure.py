@@ -46,6 +46,7 @@ C_RR = "ld-redis-replica"
 
 DB = "recon"
 KILL_AT = 12.0          # 压测开始多少秒后杀主库
+STALL_S = 3.0            # 场景 D：把复制链路打断多少秒再断电
 POLL = 0.2              # 采样间隔（受 docker exec 往返影响，实测约 0.2~0.3s）
 PRINT_EVERY = 1.0       # 时间线每秒打一行
 CLIENTS = 16            # 必须与 load-pg.sh 的 -c 一致（Little 定律兜底要用它）
@@ -437,6 +438,100 @@ def serial_commit_latency():
     return lat
 
 
+def settle_after_kill(kill_epoch, rate_timeline, serial_ms, load_service="load-pg"):
+    """断电之后的固定动作：故障发现 → 回放追平 → 提升 → 可写 → 收压测 → 取证结算。
+
+    所有场景共用这一份，保证 A / B / D 的计量口径一模一样。
+    """
+    t_detect = None
+    while time.time() - kill_epoch < 90:
+        try:
+            s = psql(C_STANDBY, "SELECT coalesce((SELECT status FROM pg_stat_wal_receiver), 'none')")
+        except SqlError:
+            s = "query-failed"
+        if s != "streaming":
+            t_detect = time.time() - kill_epoch
+            print("  %5.2fs  从库察觉主库消失（wal receiver = %s）" % (t_detect, s))
+            break
+        time.sleep(0.1)
+    if t_detect is None:
+        raise RuntimeError("90s 内从库没察觉到主库消失")
+
+    # 先记下"断电瞬间回放到哪儿"，再等回放追平"已经收到了多少"——两者之差就是回放延迟
+    mx_replayed, _ = ledger_stats(C_STANDBY)
+    catchup_s = wait_replay_caught_up()
+    mx_recv, _ = ledger_stats(C_STANDBY)
+    print("  %5.2fs  回放追平已接收的 WAL（断电瞬间回放落后 %d 行）"
+          % (catchup_s, mx_recv - mx_replayed))
+
+    tp = time.time()
+    psql(C_STANDBY, "SELECT pg_promote(true, 120)")
+    t_promote = time.time() - tp
+    print("  %5.2fs  提升完成（pg_promote 返回）" % (time.time() - kill_epoch))
+
+    t_write = None
+    while time.time() - kill_epoch < 120:
+        try:
+            psql(C_STANDBY, "INSERT INTO probe DEFAULT VALUES")
+            t_write = time.time() - kill_epoch
+            break
+        except SqlError:
+            time.sleep(0.1)
+    if t_write is None:
+        raise RuntimeError("提升后 120s 内仍写不进去")
+
+    # 先收压测结果、再把压测端打死：取证要重启旧主库，绝不能让任何东西写进去
+    pg_tps, pg_lat = parse_pgbench(dc("logs", load_service, check=False).stdout)
+    dc("kill", load_service, check=False)
+
+    tps = ledger_rate(rate_timeline) or pg_tps
+    if pg_lat is not None:
+        lat, lat_src = pg_lat, "pgbench"
+    else:
+        lat, lat_src = check_latency(CLIENTS, tps), "little"
+
+    fx = forensic_after_kill(mx_recv)
+    lost_rows = max(0, fx["crash_max"] - mx_recv)
+    lost_span_ms = (fx["lost_ts_max"] - fx["lost_ts_min"]) * 1000.0 if fx["lost_cnt"] else 0.0
+    lost_gap_ms = max(0.0, (kill_epoch - fx["lost_ts_max"]) * 1000.0) if fx["lost_cnt"] else 0.0
+    equiv_ms = (lost_rows / tps * 1000.0) if tps else 0.0
+
+    print("  ── 结算 ──")
+    print("  旧主库已提交(取证)     : %d 行   ← crash recovery 恢复出来的真值" % fx["crash_max"])
+    print("  断电瞬间从库已回放     : %d 行   ← 比「手上有多少」少 %d 行"
+          % (mx_replayed, mx_recv - mx_replayed))
+    print("  等回放追平后从库已接收 : %d 行   ← 这才是故障后能活下来的" % mx_recv)
+    print("  丢失行数               : %d" % lost_rows)
+    if lost_rows:
+        print("  丢失写的时间跨度       : %.2f ms" % lost_span_ms)
+        print("  最后一笔丢失写距断电   : %.2f ms" % lost_gap_ms)
+    print("  等价丢失时间           : %.2f ms（丢失行数 ÷ 写入速率）" % equiv_ms)
+    print("  故障发现 / 提升 / 可写 : %.2fs / %.2fs / %.2fs"
+          % (t_detect, t_promote, t_write))
+
+    return {
+        "detect_s": round(t_detect or 0, 2),
+        "promote_s": round(t_promote, 2),
+        "writable_s": round(t_write or 0, 2),
+        "catchup_s": round(catchup_s, 2),
+        "rows_replayed_at_kill": mx_replayed,
+        "rows_received_at_kill": mx_recv,
+        "replay_lag_rows": mx_recv - mx_replayed,
+        "rows_before_crash": fx["crash_max"],
+        "crash_recovery_s": fx["recovery_s"],
+        "lost_rows": lost_rows,
+        "lost_span_ms": round(lost_span_ms, 2),
+        "lost_gap_ms": round(lost_gap_ms, 2),
+        "lost_equiv_ms": round(equiv_ms, 2),
+        "throughput_tps": round(tps, 1) if tps else None,
+        "latency_ms": round(lat, 2) if lat else None,
+        "latency_source": lat_src if lat else None,
+        "pgbench_reported_tps": pg_tps,
+        "pgbench_reported_latency_ms": pg_lat,
+        "serial_commit_ms": serial_ms,
+    }
+
+
 def act_pg(tag, sync):
     print("\n=== %s ===" % tag)
     bootstrap_pg(sync=sync)
@@ -468,113 +563,122 @@ def act_pg(tag, sync):
             last_print = el
         time.sleep(POLL)
 
-    # ── 断电 ──
     kill_epoch = time.time()
     print("  >>> docker kill 主库（SIGKILL，模拟 AZ 断电）")
     dc("kill", "pg-primary", check=False)
 
-    # ── 故障发现 ──
-    t_detect = None
-    while time.time() - kill_epoch < 90:
-        try:
-            s = psql(C_STANDBY, "SELECT coalesce((SELECT status FROM pg_stat_wal_receiver), 'none')")
-        except SqlError:
-            s = "query-failed"
-        if s != "streaming":
-            t_detect = time.time() - kill_epoch
-            print("  %5.2fs  从库察觉主库消失（wal receiver = %s）" % (t_detect, s))
-            break
-        time.sleep(0.1)
-    if t_detect is None:
-        raise RuntimeError("90s 内从库没察觉到主库消失")
-
-    # 先记下"断电瞬间回放到哪儿"，再等回放追平"已经收到了多少"——两者之差就是回放延迟
-    mx_replayed, _ = ledger_stats(C_STANDBY)
-    catchup_s = wait_replay_caught_up()
-    mx_recv, _ = ledger_stats(C_STANDBY)
-    print("  %5.2fs  回放追平已接收的 WAL（断电瞬间回放落后 %d 行）"
-          % (catchup_s, mx_recv - mx_replayed))
-
-    # ── 提升 ──
-    tp = time.time()
-    psql(C_STANDBY, "SELECT pg_promote(true, 120)")
-    t_promote = time.time() - tp
-    print("  %5.2fs  提升完成（pg_promote 返回）" % (time.time() - kill_epoch))
-
-    t_write = None
-    while time.time() - kill_epoch < 120:
-        try:
-            psql(C_STANDBY, "INSERT INTO probe DEFAULT VALUES")
-            t_write = time.time() - kill_epoch
-            break
-        except SqlError:
-            time.sleep(0.1)
-    if t_write is None:
-        raise RuntimeError("提升后 120s 内仍写不进去")
-
-    # 先收压测结果、再把压测端打死：取证要重启旧主库，绝不能让任何东西写进去
-    pg_tps, pg_lat = parse_pgbench(dc("logs", "load-pg", check=False).stdout)
-    dc("kill", "load-pg", check=False)
-
-    tps = ledger_rate(timeline) or pg_tps
-    if pg_lat is not None:
-        lat, lat_src = pg_lat, "pgbench"
-    else:
-        lat, lat_src = check_latency(CLIENTS, tps), "little"
-
-    fx = forensic_after_kill(mx_recv)
-    survived_max = mx_recv
-    lost_rows = max(0, fx["crash_max"] - survived_max)
-    lost_span_ms = (fx["lost_ts_max"] - fx["lost_ts_min"]) * 1000.0 if fx["lost_cnt"] else 0.0
-    lost_gap_ms = max(0.0, (kill_epoch - fx["lost_ts_max"]) * 1000.0) if fx["lost_cnt"] else 0.0
-    equiv_ms = (lost_rows / tps * 1000.0) if tps else 0.0
-
-    print("  ── 结算 ──")
-    print("  旧主库已提交(取证)     : %d 行   ← crash recovery 恢复出来的真值" % fx["crash_max"])
-    print("  断电瞬间从库已回放     : %d 行   ← 比「手上有多少」少 %d 行"
-          % (mx_replayed, mx_recv - mx_replayed))
-    print("  等回放追平后从库已接收 : %d 行   ← 这才是故障后能活下来的" % survived_max)
-    print("  丢失行数               : %d" % lost_rows)
-    if lost_rows:
-        print("  丢失写的时间跨度       : %.2f ms" % lost_span_ms)
-        print("  最后一笔丢失写距断电   : %.2f ms" % lost_gap_ms)
-    print("  等价丢失时间           : %.2f ms（丢失行数 ÷ 写入速率）" % equiv_ms)
-    print("  故障发现 / 提升 / 可写 : %.2fs / %.2fs / %.2fs"
-          % (t_detect, t_promote, t_write))
+    m = settle_after_kill(kill_epoch, timeline, serial_ms)
     print("  单连接提交延迟         : %s ms" % ("%.3f" % serial_ms if serial_ms else "?"))
-    print("  16 连接吞吐 / 延迟     : %s tps / %s ms（延迟来源：%s）"
-          % ("%.0f" % tps if tps else "?", "%.2f" % lat if lat else "?", lat_src if lat else "-"))
-
-    return {
+    m.update({
         "mode": "sync" if sync else "async",
         "replicas_streaming": timeline[-1]["replicas"] if timeline else 0,
         "max_lag_bytes": max([s["lag_bytes"] for s in timeline], default=-1),
         "lag_bytes_samples": [s["lag_bytes"] for s in timeline],
         "samples": len(timeline),
         "kill_at_s": KILL_AT,
-        "rows_before_crash": fx["crash_max"],
-        "rows_replayed_at_kill": mx_replayed,
-        "rows_received_at_kill": survived_max,
-        "replay_lag_rows": survived_max - mx_replayed,
         "rows_polled_last": pre_rows,
-        "crash_recovery_s": fx["recovery_s"],
-        "lost_rows": lost_rows,
-        "lost_span_ms": round(lost_span_ms, 2),
-        "lost_gap_ms": round(lost_gap_ms, 2),
-        "lost_equiv_ms": round(equiv_ms, 2),
-        "detect_s": round(t_detect or 0, 2),
-        "promote_s": round(t_promote, 2),
-        "writable_s": round(t_write or 0, 2),
-        "catchup_s": round(catchup_s, 2),
-        "serial_commit_ms": serial_ms,
-        "throughput_tps": round(tps, 1) if tps else None,
-        "latency_ms": round(lat, 2) if lat else None,
-        "latency_source": lat_src if lat else None,
-        "pgbench_reported_tps": pg_tps,
-        "pgbench_reported_latency_ms": pg_lat,
         "clients": CLIENTS,
         "timeline": timeline,
-    }
+    })
+    return m
+
+
+def act_stall(sync):
+    """把复制链路打断几秒，再断电 —— 这才是异步和同步真正拉开距离的地方。
+
+    A/B 两场靠"随机撞上复制瞬间"来测丢失，量级都在个位数，差别被本机微秒级 RTT 抹平了。
+    这里人为制造一个确定的落后窗口：
+      异步 —— 主库照写不误，整段落后都堆在主库上，一断电全部消失；
+      同步 —— 提交卡在等从库 flush，写入直接停摆，断电最多丢"在途"的那几笔。
+    同一枚硬币的两面：一边丢数据，一边丢可用性。
+    """
+    print("\n=== D. 复制链路被打断 %.0fs 再断电（%s）==="
+          % (STALL_S, "同步提交" if sync else "异步复制"))
+    bootstrap_pg(sync=sync)
+    print("  16 连接压测开始，先跑 3s 等速率进稳态…")
+    dc("up", "-d", "load-pg")
+
+    warm = []
+    t0 = time.time()
+    while time.time() - t0 < 3.0:
+        el = time.time() - t0
+        try:
+            n, lag, mx = [int(x) for x in psql(C_PRIMARY, LAG_SQL).split("|")]
+        except (SqlError, ValueError):
+            time.sleep(POLL)
+            continue
+        warm.append({"t": round(el, 2), "replicas": n, "lag_bytes": lag, "max_id": mx})
+        time.sleep(POLL)
+    if not warm:
+        raise RuntimeError("打断前的稳态窗口里一次都没采到账本")
+    base_rate = ledger_rate(warm)
+    rows_at_pause = warm[-1]["max_id"]
+    print("  打断前：%.0f tps，已提交 %d 行" % (base_rate or 0, rows_at_pause))
+
+    t_pause = time.time()
+    dc("pause", "pg-standby")
+    print("  >>> docker pause 从库（复制链路断了，但主库还活着）")
+
+    stall, last_print = [], -99.0
+    while time.time() - t_pause < STALL_S:
+        el = time.time() - t_pause
+        try:
+            n, lag, mx = [int(x) for x in psql(C_PRIMARY, LAG_SQL).split("|")]
+        except (SqlError, ValueError) as e:
+            print("  采样失败（跳过）: %s" % str(e).splitlines()[0])
+            time.sleep(0.25)
+            continue
+        stall.append({"t": round(el, 2), "replicas": n, "lag_bytes": lag, "max_id": mx})
+        if el - last_print >= 0.75:
+            print("  %5.2fs  已提交 %7d 行（+%d）  未落盘 %9d 字节"
+                  % (el, mx, mx - rows_at_pause, lag))
+            last_print = el
+        time.sleep(0.25)
+
+    stall_rate = None
+    if len(stall) >= 2:
+        dt = stall[-1]["t"] - stall[0]["t"]
+        if dt > 0:
+            stall_rate = (stall[-1]["max_id"] - stall[0]["max_id"]) / dt
+    max_lag = max([s["lag_bytes"] for s in stall], default=-1)
+    rows_lost_window = (stall[-1]["max_id"] - rows_at_pause) if stall else 0
+    print("  打断期间：写入 %.0f tps（打断前 %.0f），共写了 %d 行，未落盘峰值 %d 字节"
+          % (stall_rate or 0, base_rate or 0, max(0, rows_lost_window), max_lag))
+
+    kill_epoch = time.time()
+    print("  >>> docker kill 主库（从库还暂停着，落后从没追回）")
+    dc("kill", "pg-primary", check=False)
+    print("  >>> docker unpause 从库，让它带着这段落后去提升")
+    dc("unpause", "pg-standby", check=False)
+    wait_until(lambda: container_state(C_STANDBY)[0] == "running", 30, "从库容器恢复运行", 0.2)
+
+    m = settle_after_kill(kill_epoch, warm, None)
+    print("  单连接提交延迟         : 未测（本场不需要）")
+    m.update({
+        "mode": "sync" if sync else "async",
+        "stall_s": STALL_S,
+        "rate_before_tps": round(base_rate, 1) if base_rate else None,
+        "rate_during_stall_tps": round(stall_rate, 1) if stall_rate is not None else None,
+        "rows_written_during_stall": max(0, rows_lost_window),
+        "max_lag_bytes_during_stall": max_lag,
+        "clients": CLIENTS,
+        "timeline": warm,
+        "stall_timeline": stall,
+    })
+
+    print("  ── 这场的结论 ──")
+    if sync:
+        print("  从库断了 %.0fs，同步提交的选择是**不写**：写入掉到 %.0f tps，"
+              "客户端卡在等 ack。" % (STALL_S, stall_rate or 0))
+        print("  代价落在可用性上（写不进去），换来丢的是 %d 行 —— 全是在途、从未 ack 过的。"
+              % m["lost_rows"])
+    else:
+        print("  从库断了 %.0fs，异步复制的选择是**照写**：写入仍 %.0f tps，"
+              "落后堆到 %d 字节。" % (STALL_S, stall_rate or 0, m["max_lag_bytes_during_stall"]))
+        print("  代价落在数据上：断电后这 %d 行（约 %.0f ms 的写入）彻底消失，"
+              "而且客户端早就收到过 ack。"
+              % (m["lost_rows"], m["lost_equiv_ms"]))
+    return m
 
 
 # ── Redis 场景 ────────────────────────────────────────────────────────────
@@ -739,6 +843,8 @@ def main():
         if args.only != "redis":
             result["pg_async"] = act_pg("A. PostgreSQL 异步流复制", sync=False)
             result["pg_sync"] = act_pg("B. PostgreSQL 同步提交（零丢失对照）", sync=True)
+            result["stall_async"] = act_stall(sync=False)
+            result["stall_sync"] = act_stall(sync=True)
         if args.only != "pg":
             result["redis"] = act_redis()
     except Exception:
@@ -775,6 +881,15 @@ def main():
             ("提升+可写(s)", "%.2f" % (a["promote_s"] + a["writable_s"]),
              "%.2f" % (b["promote_s"] + b["writable_s"])),
         ]
+        if "stall_async" in result and "stall_sync" in result:
+            da, ds = result["stall_async"], result["stall_sync"]
+            rows += [
+                ("断链 %.0fs 期间写入(tps)" % STALL_S, cell(da, "rate_during_stall_tps", "%.0f"),
+                 cell(ds, "rate_during_stall_tps", "%.0f")),
+                ("断链期间落后峰值(字节)", cell(da, "max_lag_bytes_during_stall", "%d"),
+                 cell(ds, "max_lag_bytes_during_stall", "%d")),
+                ("断链后丢失(行)", str(da["lost_rows"]), str(ds["lost_rows"])),
+            ]
         for r in rows:
             print("%-20s %14s %14s" % r)
         if a.get("serial_commit_ms") and b.get("serial_commit_ms"):
@@ -798,14 +913,33 @@ def main():
 
     # ── 判据 ──
     ok = True
+    # 同步提交的承诺是「返回给客户端的提交，一定在从库上」，不是「本地已提交的都在从库上」。
+    # 一笔提交在本地 fsync 完成、正在等从库 ack 的这段时间里断电，它本地可见、从库没有，
+    # 但客户端从没收到过 ack —— 这不在承诺范围内。所以上界是并发数，不是 0。
     if "pg_sync" in result:
-        if result["pg_sync"]["lost_rows"] != 0:
-            print("FAIL: 同步提交下不该丢行，丢了 %d 行 —— 实验装置有问题，先别信任何结论"
-                  % result["pg_sync"]["lost_rows"])
+        lost = result["pg_sync"]["lost_rows"]
+        if lost > CLIENTS:
+            print("FAIL: 同步提交丢了 %d 行 > 并发数 %d —— 超出「在途未 ack」的上界，装置有问题"
+                  % (lost, CLIENTS))
             ok = False
+        elif lost:
+            print("注意: 同步提交丢了 %d 行，未超在途上界 %d —— 这些提交本地已落盘、客户端未收到 ack，"
+                  "不在「已确认即已复制」的承诺内。" % (lost, CLIENTS))
     if "pg_async" in result and result["pg_async"]["lost_rows"] == 0:
-        print("注意: 异步复制这次也零丢失。不是结论错了，是采样瞬间复制刚好追上；"
-              "重跑一次或加大 -c 连接数再看。")
+        print("注意: 异步复制这次零丢失。不是结论错了，是 12s 里的采样没撞上落后的尾巴；"
+              "看 D 场（人为打断链路）才有确定结论。")
+    if "stall_async" in result and "stall_sync" in result:
+        da, ds = result["stall_async"], result["stall_sync"]
+        if da["lost_rows"] > ds["lost_rows"]:
+            print("D 场对照成立：断链 %.0fs 后，异步丢 %d 行，同步丢 %d 行。"
+                  % (STALL_S, da["lost_rows"], ds["lost_rows"]))
+            if (ds["rate_during_stall_tps"] or 0) < 0.5 * (ds["rate_before_tps"] or 1):
+                print("           同步那边写入从 %.0f 掉到 %.0f tps —— 它没丢数据，它不写了。"
+                      % (ds["rate_before_tps"] or 0, ds["rate_during_stall_tps"] or 0))
+        else:
+            print("FAIL: 断链 %.0fs 后异步(%d 行)没比同步(%d 行)丢得多，这条对照没跑出差别"
+                  % (STALL_S, da["lost_rows"], ds["lost_rows"]))
+            ok = False
     if "redis" in result and not result["redis"]["min_replicas_blocked_write"]:
         print("FAIL: min-replicas-to-write=1 且无可用从库时，写入应当被拒")
         ok = False
