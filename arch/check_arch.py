@@ -79,10 +79,18 @@ def main(path):
        b.get("log_bin") and b.get("retention_days", 0) >= 7,
        f"log_bin={b.get('log_bin')} retention={b.get('retention_days')}d")
 
+    # 窗口不是 interval × fall，本地实测（sim/local_ha）三档都对得上这个式子：
+    #   首次失败已经把标签从 UP 翻走了 → 只剩 fall-1 次；
+    #   每次检查不是瞬时完成 → 要加上"一次检查多久才算失败"。
+    #   而后者由故障形态决定：端口关闭 0s / 连不上 connect 超时 2s / 冻住 check 超时 5s。
+    # 所以判据按**最坏形态**取，否则「参数合格、真机超预算」。
     hc = t["load_balancer"]["health_check"]
-    window = hc["interval_s"] * hc["unhealthy_threshold"]
-    ck(HA, "HA-08", "健康检查摘除窗口 ≤30s", window <= 30,
-       f"{hc['interval_s']}s×{hc['unhealthy_threshold']} = {window}s")
+    per_check = max(hc.get("timeout_s", 0), hc.get("timeout_check_s", 0))
+    window = (hc["unhealthy_threshold"] - 1) * (hc["interval_s"] + per_check)
+    worst = hc["unhealthy_threshold"] * (hc["interval_s"] + per_check)
+    ck(HA, "HA-08", "健康检查摘除窗口（最坏形态）≤30s", window <= 30,
+       f"({hc['unhealthy_threshold']}-1)×({hc['interval_s']}+{per_check}) = {window}s"
+       f"｜相位抖动上限 {worst}s｜本地实测 10.1/14.0/20.1s")
 
     # ---------------- 2. 分层解耦设计 ----------------
     DE = "分层解耦"
